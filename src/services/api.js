@@ -1,4 +1,4 @@
-export const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? "/api" : "http://localhost:3000");
+export const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? "/api" : "https://travel-dashboard-backend-8tds.onrender.com");
 
 function buildUrl(path) {
   if (!path) return apiUrl;
