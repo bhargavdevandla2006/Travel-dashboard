@@ -1,7 +1,29 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
+import {
+  apiUrl,
+  bookHotelSupplierOffer,
+  getHotelInventory,
+  getHotelSupplierOffer,
+  getHotelSupplierStatus,
+  searchHotelSupplier,
+} from "../services/api";
 import { getNearbyPlaces } from "../services/places";
 import { useMap } from "../context/useMap";
+
+function formatSupplierPrice(amount, currency) {
+  try {
+    return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(amount);
+  } catch {
+    return `${amount} ${currency}`;
+  }
+}
+
+function dateOffset(days) {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
 
 /* =========================================================
    HOTEL CARD
@@ -50,7 +72,7 @@ function HotelCard({
           IMAGE
       ================================================= */}
 
-      <div className="relative h-[270px] overflow-hidden bg-gradient-to-br from-slate-200 via-slate-300 to-slate-400">
+      <div className="relative h-56 overflow-hidden bg-gradient-to-br from-slate-200 via-slate-300 to-slate-400">
 
         {!imageError && image ? (
           <img
@@ -228,16 +250,12 @@ function HotelCard({
 
           <div>
             <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-              Starting from
+              Listing type
             </p>
 
             <div className="mt-1">
-              <span className="text-2xl font-black text-slate-900">
-                ₹4,500
-              </span>
-
-              <span className="ml-1 text-xs font-medium text-slate-400">
-                /night
+              <span className="text-lg font-black text-slate-700">
+                Discovery only
               </span>
             </div>
           </div>
@@ -302,38 +320,12 @@ function HotelCard({
           {/* BOOK */}
 
           <button
-            onClick={() =>
-              navigate("/booking", {
-                state: {
-                  ...hotel,
-
-                  photoUrl:
-                    unsplashPhoto?.url ||
-                    hotel.photoUrl ||
-                    null,
-
-                  photoAttribution:
-                    unsplashPhoto
-                      ? {
-                          photographerName:
-                            unsplashPhoto.photographerName,
-
-                          photographerUsername:
-                            unsplashPhoto.photographerUsername,
-
-                          photographerUrl:
-                            unsplashPhoto.photographerUrl,
-
-                          unsplashUrl:
-                            unsplashPhoto.unsplashUrl,
-                        }
-                      : null,
-                },
-              })
-            }
-            className="rounded-2xl bg-gradient-to-r from-orange-500 to-orange-600 px-4 py-3 text-sm font-bold text-white shadow-lg shadow-orange-200 transition-all duration-300 hover:-translate-y-1 hover:shadow-xl hover:shadow-orange-300 active:translate-y-0"
+            type="button"
+            disabled
+            title="This Google Places listing does not provide room inventory to TravelHub."
+            className="cursor-not-allowed rounded-2xl bg-slate-100 px-4 py-3 text-xs font-bold text-slate-500"
           >
-            Book Now
+            Not bookable here
           </button>
 
         </div>
@@ -353,13 +345,66 @@ export default function Hotels() {
   const navigate = useNavigate();
 
   const [hotels, setHotels] = useState([]);
+  const [bookableHotels, setBookableHotels] = useState([]);
+  const [inventoryError, setInventoryError] = useState("");
   const [hotelPhotos, setHotelPhotos] = useState([]);
+  const [supplierStatus, setSupplierStatus] = useState(null);
+  const [supplierSearch, setSupplierSearch] = useState({
+    destination: "",
+    checkIn: dateOffset(1),
+    checkOut: dateOffset(2),
+    adults: 2,
+    children: 0,
+    childAges: [],
+    rooms: 1,
+  });
+  const [childAgesInput, setChildAgesInput] = useState("");
+  const [supplierOffers, setSupplierOffers] = useState([]);
+  const [supplierLoading, setSupplierLoading] = useState(false);
+  const [supplierError, setSupplierError] = useState("");
+  const [supplierNotice, setSupplierNotice] = useState("");
+  const [selectedSupplierOfferId, setSelectedSupplierOfferId] = useState("");
+  const [supplierGuests, setSupplierGuests] = useState({});
+  const [pendingPriceApprovalId, setPendingPriceApprovalId] = useState("");
+  const [supplierBookingId, setSupplierBookingId] = useState("");
 
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
 
   const { location: routeLocation } = useParams();
   const { location: mapLocation } = useMap();
+
+  useEffect(() => {
+    let active = true;
+    getHotelInventory()
+      .then(({ hotels: inventory }) => {
+        if (active) setBookableHotels(inventory || []);
+      })
+      .catch((inventoryLoadError) => {
+        if (active) {
+          setInventoryError(inventoryLoadError.message);
+          console.error("Internal hotel inventory load failed:", inventoryLoadError);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getHotelSupplierStatus()
+      .then((status) => {
+        if (active) setSupplierStatus(status);
+      })
+      .catch((statusError) => {
+        console.error("Hotel supplier status load failed:", statusError);
+        if (active) setSupplierError("Unable to check external hotel supplier availability.");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
 
   /* =======================================================
@@ -425,7 +470,7 @@ export default function Hotels() {
       );
 
       const response = await fetch(
-        `http://localhost:3000/api/hotel-images?city=${encodeURIComponent(
+        `${apiUrl}/hotel-images?city=${encodeURIComponent(
           city
         )}&count=${count}`
       );
@@ -683,6 +728,83 @@ export default function Hotels() {
       ? decodeURIComponent(routeLocation)
       : mapLocation?.name;
 
+  async function searchExternalHotels(event) {
+    event.preventDefault();
+    setSupplierError("");
+    setSupplierNotice("");
+    setSupplierBookingId("");
+    setSupplierLoading(true);
+    try {
+      const location = await geocodeLocation(supplierSearch.destination);
+      if (!location) throw new Error("Unable to find that destination. Check the spelling and try again.");
+      const childAges = childAgesInput.trim()
+        ? childAgesInput.split(",").map(age => age.trim()).filter(Boolean).map(Number)
+        : [];
+      const result = await searchHotelSupplier({
+        ...supplierSearch,
+        childAges,
+        latitude: location.lat,
+        longitude: location.lng,
+      });
+      setSupplierOffers(result.offers || []);
+      if (!result.offers?.length) setSupplierNotice("No supplier rooms were returned for those dates and guests.");
+    } catch (searchError) {
+      console.error("External hotel search failed:", searchError);
+      setSupplierOffers([]);
+      setSupplierError(searchError.message || "Unable to search external hotel inventory.");
+    } finally {
+      setSupplierLoading(false);
+    }
+  }
+
+  async function loadSupplierHotelDetails(offerId) {
+    setSupplierError("");
+    try {
+      const result = await getHotelSupplierOffer(offerId);
+      setSupplierOffers((current) => current.map((offer) =>
+        offer.id === offerId ? { ...offer, ...result.offer } : offer
+      ));
+    } catch (detailsError) {
+      setSupplierError(detailsError.message || "Unable to load supplier hotel details.");
+    }
+  }
+
+  async function submitSupplierBooking(offer) {
+    setSupplierError("");
+    setSupplierNotice("");
+    setSupplierBookingId("");
+    try {
+      const result = await bookHotelSupplierOffer(offer.id, {
+        guests: supplierGuests[offer.id] || [],
+        acceptPrice: true,
+      });
+      setSupplierBookingId(String(result.booking.bookingId));
+      setSelectedSupplierOfferId("");
+      setPendingPriceApprovalId("");
+      setSupplierNotice([
+        result.booking.evaluationNotice,
+        result.booking.mockNotice,
+        result.booking.priceMismatchNotice,
+        `TravelHub booking ID: ${result.booking.bookingId}.`,
+      ].filter(Boolean).join(" "));
+    } catch (bookingError) {
+      const updatedOffer = bookingError.response?.offer;
+      if (bookingError.response?.bookingId) {
+        setSupplierBookingId(String(bookingError.response.bookingId));
+        setSelectedSupplierOfferId("");
+        setSupplierNotice(`Supplier booking outcome is unknown. Do not retry; contact support with TravelHub booking ID ${bookingError.response.bookingId}.`);
+      }
+      if (bookingError.response?.priceChanged && updatedOffer) {
+        setSupplierOffers((current) => current.map((item) =>
+          item.id === offer.id ? { ...item, ...updatedOffer } : item
+        ));
+        setPendingPriceApprovalId(offer.id);
+        setSupplierNotice("The supplier price or booking terms changed. Review the updated offer and explicitly accept it before booking.");
+      }
+      setSupplierError(bookingError.message || "Supplier booking could not be completed.");
+    }
+  }
+
 
   return (
 
@@ -704,8 +826,17 @@ export default function Hotels() {
 
             <div>
 
-              <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-orange-100 bg-orange-50 px-4 py-2 text-xs font-black uppercase tracking-[0.2em] text-orange-600">
+              <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex items-center gap-2 rounded-full border border-orange-100 bg-orange-50 px-4 py-2 text-xs font-black uppercase tracking-[0.2em] text-orange-600">
                 ✦ Premium stays
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigate("/")}
+                  className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white/80 px-4 py-2 text-sm font-bold text-slate-700 transition hover:border-orange-200 hover:bg-orange-50 hover:text-orange-700"
+                >
+                  <span aria-hidden="true">←</span> Travel dashboard
+                </button>
               </div>
 
               <h1 className="text-4xl font-black tracking-tight text-slate-950 md:text-6xl">
@@ -766,8 +897,269 @@ export default function Hotels() {
 
       </section>
 
+          <section className="mx-auto max-w-7xl px-5 pt-9 md:px-8">
+            <div className="rounded-[30px] border border-emerald-100 bg-gradient-to-br from-emerald-50 via-white to-teal-50 p-6 shadow-[0_16px_45px_rgba(16,120,91,0.08)] md:p-8">
+              <div className="flex flex-wrap items-end justify-between gap-4">
+                <div>
+                  <p className="text-xs font-black uppercase tracking-[0.2em] text-emerald-700">TravelHub inventory</p>
+                  <h2 className="mt-2 text-2xl font-black text-slate-900">Stays you can book here</h2>
+                  <p className="mt-2 text-sm text-slate-600">Live room availability and prices come from our internal inventory.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigate("/admin/hotel-inventory")}
+                  className="rounded-full border border-emerald-200 bg-white px-4 py-2 text-sm font-bold text-emerald-800 transition hover:bg-emerald-50"
+                >
+                  Inventory setup
+                </button>
+              </div>
+              {inventoryError && (
+                <p role="alert" className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">{inventoryError}</p>
+              )}
+              {bookableHotels.length > 0 ? (
+                <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {bookableHotels.map((hotel) => (
+                    <article key={hotel.room_type_id} className="overflow-hidden rounded-2xl border border-white bg-white shadow-sm">
+                      <img src={hotel.image || ""} alt="" className="h-40 w-full object-cover" />
+                      <div className="p-5">
+                        <h3 className="text-lg font-black text-slate-900">{hotel.hotel_name}</h3>
+                        <p className="mt-1 text-sm text-slate-500">{hotel.location}</p>
+                        <p className="mt-4 text-sm font-semibold text-slate-700">{hotel.room_type_name} · ₹{(hotel.price_paise / 100).toLocaleString("en-IN")} / night</p>
+                        <p className="mt-1 text-xs text-emerald-700">{hotel.total_rooms} rooms in inventory; dates are checked before payment.</p>
+                        <button
+                          type="button"
+                          onClick={() => navigate("/booking", {
+                            state: {
+                              name: hotel.hotel_name,
+                              vicinity: hotel.location,
+                              image: hotel.image,
+                              price_paise: hotel.price_paise,
+                              total_rooms: hotel.total_rooms,
+                              room_type_id: hotel.room_type_id,
+                              room_type_name: hotel.room_type_name,
+                            },
+                          })}
+                          className="mt-5 w-full rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white transition hover:bg-emerald-800"
+                        >
+                          Choose dates and book
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : !inventoryError ? (
+                <p className="mt-5 rounded-2xl border border-dashed border-emerald-200 bg-white/70 p-5 text-sm font-medium text-slate-600">
+                  No TravelHub rooms are bookable yet. The inventory administrator must set verified room counts and nightly prices first. Google Places results below are discovery-only and cannot be booked through this app.
+                </p>
+              ) : null}
+            </div>
+          </section>
 
-      {/* =================================================
+          <section className="mx-auto max-w-7xl px-5 pt-9 md:px-8">
+            <div className="rounded-[30px] border border-sky-200 bg-gradient-to-br from-sky-50 via-white to-indigo-50 p-6 shadow-[0_16px_45px_rgba(30,64,175,0.08)] md:p-8">
+              <p className="text-xs font-black uppercase tracking-[0.2em] text-sky-800">External supplier inventory</p>
+              <h2 className="mt-2 text-2xl font-black text-slate-900">Search Hotelbeds rooms</h2>
+              <p className="mt-2 text-sm text-slate-600">External supplier rates are separate from TravelHub inventory. Google Places remains discovery-only.</p>
+              {supplierStatus?.mode === "evaluation" && (
+                <p className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm font-semibold text-amber-900">
+                  Hotelbeds evaluation mode: test bookings are not real property reservations and do not charge a payment method.
+                </p>
+              )}
+              {supplierStatus?.mode === "mock" && (
+                <p className="mt-4 rounded-xl border border-amber-400 bg-amber-100 p-3 text-sm font-black text-amber-950">
+                  SIMULATION ONLY: displayed property/rate data is fabricated; no supplier is contacted and no reservation exists.
+                </p>
+              )}
+              {supplierStatus?.mode === "production" && (
+                <p className="mt-4 rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-sm font-semibold text-emerald-900">
+                  Live Hotelbeds inventory. Booking is only available for rates payable directly at the property.
+                </p>
+              )}
+              {supplierStatus && !supplierStatus.enabled && (
+                <p className="mt-4 rounded-xl border border-slate-200 bg-slate-100 p-3 text-sm text-slate-700">
+                  External search is disabled until Hotelbeds credentials and an evaluation or production mode are configured.
+                </p>
+              )}
+              <form onSubmit={searchExternalHotels} className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+                <label className="text-sm font-semibold text-slate-700 lg:col-span-2">
+                  Destination
+                  <input required maxLength={120} value={supplierSearch.destination}
+                    onChange={(event) => setSupplierSearch({ ...supplierSearch, destination: event.target.value })}
+                    placeholder="City or area" className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Check-in
+                  <input required type="date" min={dateOffset(1)}
+                    value={supplierSearch.checkIn}
+                    onChange={(event) => setSupplierSearch({ ...supplierSearch, checkIn: event.target.value })}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Check-out
+                  <input required type="date" min={supplierSearch.checkIn} value={supplierSearch.checkOut}
+                    onChange={(event) => setSupplierSearch({ ...supplierSearch, checkOut: event.target.value })}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Adults / room
+                  <input required type="number" min="1" max="8" value={supplierSearch.adults}
+                    onChange={(event) => setSupplierSearch({ ...supplierSearch, adults: Number(event.target.value) })}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Children / room
+                  <input required type="number" min="0" max="4" value={supplierSearch.children}
+                    onChange={(event) => {
+                      const children = Number(event.target.value);
+                      setSupplierSearch({
+                        ...supplierSearch,
+                        children,
+                        childAges: Array.from({ length: children }, (_, index) => supplierSearch.childAges[index] ?? 0),
+                      });
+                      setChildAgesInput(Array.from({ length: children }, (_, index) => supplierSearch.childAges[index] ?? 0).join(", "));
+                    }}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Children ages
+                  <input type="text" inputMode="numeric" value={childAgesInput}
+                    onChange={(event) => setChildAgesInput(event.target.value)}
+                    placeholder="Ages per room, comma-separated (0-17)"
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <label className="text-sm font-semibold text-slate-700">
+                  Rooms
+                  <input required type="number" min="1" max="5" value={supplierSearch.rooms}
+                    onChange={(event) => setSupplierSearch({ ...supplierSearch, rooms: Number(event.target.value) })}
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2" />
+                </label>
+                <button type="submit" disabled={!supplierStatus?.enabled || supplierLoading}
+                  className="rounded-xl bg-sky-800 px-5 py-3 font-bold text-white disabled:cursor-not-allowed disabled:bg-slate-400 sm:col-span-2 lg:col-span-6">
+                  {supplierLoading ? "Searching supplier inventory..." : "Search external rooms"}
+                </button>
+              </form>
+              {supplierError && <p role="alert" className="mt-4 rounded-xl bg-rose-50 p-3 text-sm font-semibold text-rose-800">{supplierError}</p>}
+              {supplierNotice && <p role="status" className="mt-4 rounded-xl bg-sky-100 p-3 text-sm font-semibold text-sky-900">{supplierNotice}</p>}
+              {supplierBookingId && (
+                <button type="button" onClick={() => navigate("/mailbox")}
+                  className="mt-3 rounded-xl bg-sky-800 px-5 py-2 font-bold text-white">
+                  View booking history
+                </button>
+              )}
+              {supplierOffers.length > 0 && (
+                <div className="mt-5 grid gap-4 lg:grid-cols-2">
+                  {supplierOffers.map((offer) => {
+                    const selected = selectedSupplierOfferId === offer.id;
+                    const guestCount = (offer.adults + offer.children) * offer.rooms;
+                    const guests = supplierGuests[offer.id] || Array.from({ length: guestCount }, () => ({ firstName: "", lastName: "" }));
+                    return (
+                      <article key={offer.id} className="overflow-hidden rounded-2xl border border-sky-100 bg-white shadow-sm">
+                        {offer.content?.images?.[0] && (
+                          <img src={offer.content.images[0]} alt={offer.hotelName} className="h-48 w-full object-cover" loading="lazy" />
+                        )}
+                        <div className="p-5">
+                          <p className="text-xs font-black uppercase tracking-wider text-sky-800">
+                            Hotelbeds {offer.supplierMode === "evaluation" ? "evaluation" : offer.supplierMode === "mock" ? "simulation" : "live supplier"}
+                          </p>
+                          <h3 className="mt-1 text-lg font-bold text-slate-900">{offer.hotelName}</h3>
+                          <p className="text-sm text-slate-600">
+                            {offer.content?.address || [offer.zoneName, offer.destinationName || supplierSearch.destination].filter(Boolean).join(", ")}
+                          </p>
+                          <p className="mt-1 text-xs text-slate-500">Stay: {offer.checkIn} to {offer.checkOut}</p>
+                          <p className="mt-3 font-semibold text-slate-800">{offer.roomName}{offer.boardName ? ` · ${offer.boardName}` : ""}</p>
+                          <p className="mt-1 text-sm text-slate-600">{offer.availableRooms} rooms reported · {offer.adults} adult(s), {offer.children} child(ren) per room · {offer.rooms} room(s)</p>
+                          <p className="mt-3 text-xl font-black text-sky-900">{formatSupplierPrice(offer.price, offer.currency)}</p>
+                          <p className="text-xs text-slate-500">
+                            {offer.priceSource === "net" ? "Supplier net rate; tax inclusion may vary." : "Price returned by Hotelbeds; confirm applicable taxes below."}
+                            {" "}Payment: {offer.paymentType || "not specified"}.
+                          </p>
+                          {offer.taxes && <p className="mt-2 break-words text-xs text-slate-600">Supplier taxes/fees: {JSON.stringify(offer.taxes)}</p>}
+                          {offer.priceBreakdown && (
+                            <details className="mt-2 text-xs text-slate-700">
+                              <summary className="cursor-pointer font-bold">Supplier price breakdown</summary>
+                              <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-2">{JSON.stringify(offer.priceBreakdown, null, 2)}</pre>
+                            </details>
+                          )}
+                          <p className="mt-2 text-xs text-slate-600">
+                            Cancellation: {offer.cancellationPolicies.length
+                              ? offer.cancellationPolicies.map((policy) => [
+                                policy.from ? `from ${policy.from}` : "",
+                                policy.amount != null ? `${policy.amount} ${offer.currency}` : "",
+                                policy.description || "",
+                              ].filter(Boolean).join(" — ")).join("; ")
+                              : "No cancellation terms returned; verify with the supplier before booking."}
+                          </p>
+                          {offer.content?.images?.length > 1 && (
+                            <div className="mt-3 flex gap-2 overflow-x-auto">
+                              {offer.content.images.slice(1, 5).map((photo) => (
+                                <img key={photo} src={photo} alt={offer.hotelName} className="h-16 w-24 rounded-lg object-cover" loading="lazy" />
+                              ))}
+                            </div>
+                          )}
+                          <div className="mt-4 flex flex-wrap gap-2">
+                            <button type="button" onClick={() => loadSupplierHotelDetails(offer.id)}
+                              className="rounded-xl border border-sky-700 px-4 py-2 text-sm font-bold text-sky-800">
+                              {offer.content ? "Refresh hotel details" : "Load hotel details and photos"}
+                            </button>
+                            <button type="button" onClick={() => {
+                              setSelectedSupplierOfferId(selected ? "" : offer.id);
+                              setSupplierGuests((current) => current[offer.id] ? current : {
+                                ...current,
+                                [offer.id]: Array.from({ length: guestCount }, () => ({ firstName: "", lastName: "" })),
+                              });
+                            }}
+                              disabled={offer.paymentType !== "AT_HOTEL" && offer.supplierMode !== "mock"}
+                              className="rounded-xl bg-sky-800 px-4 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:bg-slate-400">
+                              {selected ? "Close booking form" : "Review rate and book"}
+                            </button>
+                          </div>
+                          {selected && (
+                            <div className="mt-4 rounded-xl bg-slate-50 p-4">
+                              <p className="mb-3 text-sm font-bold text-slate-900">Guest names · pay at the property</p>
+                              {guests.map((guest, index) => (
+                                <div key={index} className="mb-3 grid gap-2 sm:grid-cols-2">
+                                  <input aria-label={`Guest ${index + 1} first name`} value={guest.firstName}
+                                    onChange={(event) => setSupplierGuests((current) => ({
+                                      ...current,
+                                      [offer.id]: (current[offer.id] || guests).map((item, itemIndex) =>
+                                        itemIndex === index ? { ...item, firstName: event.target.value } : item),
+                                    }))}
+                                    placeholder={`Guest ${index + 1} first name`} maxLength={80}
+                                    className="rounded-lg border border-slate-300 px-3 py-2" />
+                                  <input aria-label={`Guest ${index + 1} last name`} value={guest.lastName}
+                                    onChange={(event) => setSupplierGuests((current) => ({
+                                      ...current,
+                                      [offer.id]: (current[offer.id] || guests).map((item, itemIndex) =>
+                                        itemIndex === index ? { ...item, lastName: event.target.value } : item),
+                                    }))}
+                                    placeholder={`Guest ${index + 1} last name`} maxLength={80}
+                                    className="rounded-lg border border-slate-300 px-3 py-2" />
+                                </div>
+                              ))}
+                              {pendingPriceApprovalId === offer.id && (
+                                <p className="mb-3 rounded-lg bg-amber-100 p-3 text-sm font-bold text-amber-950">
+                                  Review the new total of {formatSupplierPrice(offer.price, offer.currency)}. Your next click accepts this updated price.
+                                </p>
+                              )}
+                              <button type="button" onClick={() => submitSupplierBooking(offer)}
+                                className="rounded-xl bg-emerald-700 px-5 py-3 font-bold text-white">
+                                {pendingPriceApprovalId === offer.id ? "Accept updated price and book" : `Confirm at ${formatSupplierPrice(offer.price, offer.currency)}`}
+                              </button>
+                              <p className="mt-2 text-xs text-slate-500">
+                                Supplier payment terms apply. TravelHub does not charge this rate through Razorpay.
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* =================================================
           ERROR
       ================================================= */}
 
@@ -800,7 +1192,7 @@ export default function Hotels() {
                 className="overflow-hidden rounded-[30px] bg-white shadow-sm"
               >
 
-                <div className="h-[270px] animate-pulse bg-slate-200" />
+                <div className="h-56 animate-pulse bg-slate-200" />
 
                 <div className="space-y-4 p-5">
 

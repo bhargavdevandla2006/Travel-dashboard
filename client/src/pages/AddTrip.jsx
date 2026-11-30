@@ -12,16 +12,30 @@ import {
 import {
   createLocalNotification,
   createTrip,
+  updateTripSchedule,
 } from "../services/api";
 import { getBudgetForTrip } from "../utils/budget";
 
 export default function AddTrip() {
   const navigate = useNavigate();
   const location = useLocation();
+  const tripToSchedule = location.state?.trip || null;
 
   const [destination, setDestination] = useState(
-    location.state?.destination || ""
+    tripToSchedule?.location || location.state?.destination || ""
   );
+  const [startDate, setStartDate] = useState(
+    location.state?.startDate || tripToSchedule?.start_date || ""
+  );
+  const [endDate, setEndDate] = useState(
+    location.state?.endDate || tripToSchedule?.end_date || ""
+  );
+  const [budget, setBudget] = useState(() => {
+    const savedBudget = Number.parseFloat(
+      String(tripToSchedule?.price ?? "").replace(/[^\d.]/g, "")
+    );
+    return Number.isFinite(savedBudget) ? String(savedBudget) : "";
+  });
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -42,6 +56,11 @@ export default function AddTrip() {
       return;
     }
 
+    if (!startDate || !endDate || endDate < startDate) {
+      setError("Choose valid travel dates. Your return date must be on or after your departure date.");
+      return;
+    }
+
     try {
       setLoading(true);
 
@@ -49,15 +68,28 @@ export default function AddTrip() {
       // GET DESTINATION INFORMATION
       // ========================================================
 
-      const wiki = await fetch(
-        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
-          cleanDestination
-        )}`
-      );
-
-      const wikiData = wiki.ok
-        ? await wiki.json()
-        : {};
+      let wikiData = {};
+      if (!tripToSchedule) {
+        try {
+          const wiki = await fetch(
+            `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(
+              cleanDestination
+            )}`
+          );
+          if (wiki.ok) {
+            wikiData = await wiki.json();
+          } else {
+            console.warn(
+              `Destination preview returned ${wiki.status}; saving the trip without it.`
+            );
+          }
+        } catch (metadataError) {
+          console.warn(
+            "Destination preview could not be loaded; saving the trip without it.",
+            metadataError
+          );
+        }
+      }
 
       // ========================================================
       // CREATE NEW TRIP
@@ -65,19 +97,20 @@ export default function AddTrip() {
 
       const tripData = {
         title:
+          tripToSchedule?.title ||
           wikiData.title ||
           cleanDestination,
 
         location: cleanDestination,
 
-        price:
-          Math.floor(
-            Math.random() * 5000
-          ) + 500,
+        price: budget ? Number(budget) : "",
 
         image:
+          tripToSchedule?.image ||
           wikiData.thumbnail?.source ||
           "https://via.placeholder.com/400x250",
+        start_date: startDate,
+        end_date: endDate,
       };
       const tripBudget = getBudgetForTrip(tripData);
 
@@ -87,7 +120,15 @@ export default function AddTrip() {
       // SAVE NEW TRIP
       // ========================================================
 
-      await createTrip(tripData);
+      if (tripToSchedule) {
+        await updateTripSchedule(tripToSchedule.id, {
+          start_date: startDate,
+          end_date: endDate,
+          price: tripData.price,
+        });
+      } else {
+        await createTrip(tripData);
+      }
 
       // ========================================================
       // NOTIFICATION
@@ -95,15 +136,19 @@ export default function AddTrip() {
 
       createLocalNotification({
         type: "trip",
-        title: "Trip added",
-        message: `${tripData.title} was added to your trips.`,
+        title: tripToSchedule ? "Trip dates saved" : "Trip added",
+        message: tripToSchedule
+          ? `Dates for ${tripData.title} were saved to your calendar.`
+          : `${tripData.title} was added to your trips.`,
       });
 
       // ========================================================
       // GO BACK TO TRIPS
       // ========================================================
 
-      navigate(`/trips?budget=${tripBudget}`);
+      navigate(
+        tripToSchedule ? "/" : `/trips?budget=${tripBudget}`
+      );
 
     } catch (error) {
       console.error(
@@ -320,12 +365,13 @@ export default function AddTrip() {
               </p>
 
               <h2 className="text-2xl font-bold text-white">
-                Enjoy your Trips
+                {tripToSchedule ? "Schedule your trip" : "Plan a new trip"}
               </h2>
 
               <p className="max-w-[22rem] text-sm leading-6 text-slate-300">
-                Enter a place and we'll build a
-                destination preview for you.
+                {tripToSchedule
+                  ? "Choose your travel dates and we'll add this trip to your calendar."
+                  : "Enter a place and we'll build a destination preview for you."}
               </p>
 
             </div>
@@ -342,12 +388,57 @@ export default function AddTrip() {
                 type="text"
                 placeholder="Enter a destination"
                 value={destination}
+                readOnly={Boolean(tripToSchedule)}
                 onChange={(e) =>
                   setDestination(e.target.value)
                 }
                 className="mt-4 w-full rounded-[26px] border border-white/10 bg-white px-5 py-4 font-semibold text-slate-950 outline-none transition placeholder:text-slate-500 focus:border-sky-400 focus:ring-4 focus:ring-sky-400/20"
               />
 
+            </label>
+
+            <div className="mt-5 grid gap-4 sm:grid-cols-2">
+              <label className="block text-sm font-semibold text-slate-100">
+                Departure
+                <input
+                  type="date"
+                  value={startDate}
+                  required
+                  onChange={(event) => {
+                    setStartDate(event.target.value);
+                    if (endDate && event.target.value > endDate) {
+                      setEndDate(event.target.value);
+                    }
+                  }}
+                  className="mt-2 w-full rounded-2xl border border-white/10 bg-white px-4 py-3 text-slate-950 outline-none focus:border-sky-400 focus:ring-4 focus:ring-sky-400/20"
+                />
+              </label>
+              <label className="block text-sm font-semibold text-slate-100">
+                Return
+                <input
+                  type="date"
+                  value={endDate}
+                  min={startDate || undefined}
+                  required
+                  onChange={(event) => setEndDate(event.target.value)}
+                  className="mt-2 w-full rounded-2xl border border-white/10 bg-white px-4 py-3 text-slate-950 outline-none focus:border-sky-400 focus:ring-4 focus:ring-sky-400/20"
+                />
+              </label>
+            </div>
+
+            <label className="mt-5 block text-sm font-semibold text-slate-100">
+              Estimated trip budget
+              <span className="ml-2 font-normal text-slate-400">Optional · INR</span>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                inputMode="numeric"
+                value={budget}
+                onChange={(event) => setBudget(event.target.value)}
+                placeholder="e.g. 25000"
+                className="mt-2 w-full rounded-2xl border border-white/10 bg-white px-4 py-3 text-slate-950 outline-none placeholder:text-slate-500 focus:border-sky-400 focus:ring-4 focus:ring-sky-400/20"
+              />
             </label>
 
             {/* ==================================================
@@ -363,8 +454,8 @@ export default function AddTrip() {
               className="mt-8 inline-flex w-full items-center justify-center rounded-[26px] bg-gradient-to-r from-sky-400 to-cyan-300 px-6 py-4 text-base font-bold text-slate-950 shadow-[0_12px_30px_rgba(34,211,238,0.2)] transition hover:-translate-y-0.5 hover:shadow-[0_16px_35px_rgba(34,211,238,0.3)] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {loading
-                ? "Generating..."
-                : "Generate Trip"}
+                ? tripToSchedule ? "Saving dates..." : "Generating..."
+                : tripToSchedule ? "Save trip dates" : "Generate Trip"}
             </button>
 
             {/* ==================================================

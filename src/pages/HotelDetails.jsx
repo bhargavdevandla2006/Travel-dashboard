@@ -1,15 +1,15 @@
 import { useLocation, useNavigate } from "react-router-dom";
-
 export default function HotelDetails() {
     const {state} = useLocation();
     const navigate = useNavigate()
+    const hotelImage = state?.image || state?.photoUrl || "https://images.unsplash.com/photo-1566073771259-6a8506099945";
 
     if(!state)  return <h1>No Hotels Selected</h1>
 
     return (
     <div className="min-h-screen bg-gray-100">
       <img
-        src="https://images.unsplash.com/photo-1566073771259-6a8506099945"
+        src={hotelImage}
         alt="hotel"
         className="w-full h-[400px] object-cover"
       />
@@ -24,7 +24,7 @@ export default function HotelDetails() {
         </p>
 
         <div className="mt-4">
-          ⭐ 4.8 Excellent
+          {state.room_type_id ? "TravelHub inventory" : "Google Places discovery listing"}
         </div>
 
         <div className="mt-6">
@@ -49,18 +49,26 @@ export default function HotelDetails() {
 
         <div className="mt-8 flex justify-between">
           <h2 className="text-3xl font-bold text-orange-500">
-            ₹4500/night
+            {state.room_type_id
+              ? `₹${(state.price_paise / 100).toLocaleString("en-IN")}/night`
+              : "No live room price"}
           </h2>
 
           <button
-            onClick={() =>
+            disabled={!state.room_type_id}
+            onClick={() => {
+              if (!state.room_type_id) return;
+
               navigate("/booking", {
-                state,
-              })
-            }
-            className="bg-orange-500 text-white px-8 py-3 rounded-xl"
+                state: {
+                  ...state,
+                  photoUrl: hotelImage,
+                },
+              });
+            }}
+            className="bg-orange-500 text-white px-8 py-3 rounded-xl disabled:cursor-not-allowed disabled:bg-slate-400"
           >
-            Book Now
+            {state.room_type_id ? "Book Now" : "Discovery only — not bookable here"}
           </button>
         </div>
       </div>

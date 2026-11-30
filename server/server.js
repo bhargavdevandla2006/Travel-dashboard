@@ -9,12 +9,29 @@ const Razorpay = require("razorpay");
 const cookieParser = require("cookie-parser");
 const crypto = require("crypto");
 const { getUniqueHotelPhotos } = require("./hotelImages");
+const {
+    createHotelBookingService,
+    validateCapturedPayment,
+    verifyRazorpaySignature,
+    verifyRazorpayWebhookSignature,
+} = require("./hotelBooking");
+const { createBookingHistoryService } = require("./bookingHistory");
+const { createSupplierConfiguration } = require("./suppliers/supplierFactory");
+const { createSupplierService } = require("./suppliers/supplierService");
+const { createSupplierRouter } = require("./suppliers/supplierRoutes");
 // Load environment variables
 dotenv.config();
 
-console.log("Razorpay Key ID:", process.env.RAZORPAY_KEY_ID);
-console.log("Secret exists:", !!process.env.RAZORPAY_KEY_SECRET);
-console.log("Secret length:", process.env.RAZORPAY_KEY_SECRET?.length);
+const SECRET =
+    process.env.JWT_SECRET || "travel_secret_key";
+
+const isProduction =
+    process.env.NODE_ENV === "production";
+
+if (isProduction && (!process.env.JWT_SECRET || process.env.JWT_SECRET.trim().length < 32)) {
+    throw new Error("A JWT_SECRET of at least 32 characters must be configured in production.");
+}
+
 // Email service
 const {
     sendEmail,
@@ -25,25 +42,30 @@ const {
 verifyEmailConnection();
 
 const auth = require("./middleware/auth");
+const createTrustedOriginMiddleware = require("./middleware/trustedOrigin");
 
 const app = express();
 
 const PORT = process.env.PORT || 3000;
 
-const SECRET =
-    process.env.JWT_SECRET || "travel_secret_key";
-
-const isProduction =
-    process.env.NODE_ENV === "production";
-
 const allowedOrigins = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5174",
+    ...(!isProduction ? [
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://localhost:5175",
+        "http://localhost:5176",
+        "http://localhost:5177",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+        "http://127.0.0.1:5175",
+        "http://127.0.0.1:5176",
+        "http://127.0.0.1:5177",
+    ] : []),
     "https://travel-dashboard-sklj.vercel.app",
     "https://travel-dashboard-lnfg.vercel.app"
 ];
+
+const trustedOrigin = createTrustedOriginMiddleware(allowedOrigins);
 
 
 
@@ -71,13 +93,14 @@ app.use(
     })
 );
 
+app.use("/razorpay/webhook", express.raw({ type: "application/json" }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
 
 
-const dbPath = path.join(__dirname, "travel.db");
+const dbPath = process.env.SQLITE_DB_PATH || path.join(__dirname, "travel.db");
 
 const db = new sqlite3.Database(
     dbPath,
@@ -88,6 +111,7 @@ const db = new sqlite3.Database(
                 err.message
             );
         } else {
+            db.configure("busyTimeout", 5000);
             console.log(
                 "✅ SQLite connected:",
                 dbPath
@@ -176,6 +200,47 @@ function get(sql, params = []) {
     });
 }
 
+const hotelBooking = createHotelBookingService({ run, get, all });
+const bookingHistory = createBookingHistoryService({ run, get, all });
+const supplierConfiguration = createSupplierConfiguration();
+const hotelSupplier = createSupplierService({ run, get, all, configuration: supplierConfiguration });
+app.use("/hotel-suppliers", createSupplierRouter({
+    express,
+    auth,
+    trustedOrigin,
+    service: hotelSupplier,
+}));
+
+async function requireHotelAdmin(req, res, next) {
+    const adminEmails = (process.env.HOTEL_ADMIN_EMAILS || "")
+        .split(",")
+        .map(email => email.trim().toLowerCase())
+        .filter(Boolean);
+    if (adminEmails.length === 0) {
+        return res.status(503).json({
+            success: false,
+            message: "Hotel inventory administration is not configured.",
+        });
+    }
+
+    try {
+        const user = await get("SELECT email FROM users WHERE id = ?", [req.user.id]);
+        if (!user || !adminEmails.includes(String(user.email || "").toLowerCase())) {
+            return res.status(403).json({
+                success: false,
+                message: "Hotel inventory administrator access is required.",
+            });
+        }
+        next();
+    } catch (error) {
+        console.error("HOTEL ADMIN AUTHORIZATION ERROR:", error);
+        res.status(500).json({
+            success: false,
+            message: "Unable to verify inventory administration access.",
+        });
+    }
+}
+
 function normalizePhone(phone) {
     if (phone === null || phone === undefined) return "";
 
@@ -203,6 +268,16 @@ function normalizePhone(phone) {
     }
 
     return normalized;
+}
+
+function isValidDateOnly(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return false;
+    }
+
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value;
 }
 
 function generateOtp() {
@@ -284,6 +359,7 @@ async function initializeDatabase() {
     console.log("🔧 Initializing SQLite database");
     console.log("=================================");
 
+await run("PRAGMA foreign_keys = ON");
 
 // USERS FIRST
 await run(`
@@ -338,6 +414,21 @@ await run(`
       REFERENCES users(id)
   )
 `);
+
+    const bookingColumns =
+        await all("PRAGMA table_info(bookings)");
+
+    const existingBookingColumns =
+        new Set(bookingColumns.map(column => column.name));
+
+    if (!existingBookingColumns.has("hotel_image")) {
+        await run("ALTER TABLE bookings ADD COLUMN hotel_image TEXT");
+        console.log("✅ Added bookings.hotel_image");
+    }
+
+    await hotelBooking.initialize();
+    await bookingHistory.initialize();
+    await hotelSupplier.initialize();
 
     const userColumns =
         await all("PRAGMA table_info(users)");
@@ -420,9 +511,24 @@ await run(`
             location TEXT,
             price TEXT,
             image TEXT,
+            start_date TEXT,
+            end_date TEXT,
             user_id INTEGER
         )
     `);
+
+    const tripColumns =
+        await all("PRAGMA table_info(trips)");
+
+    const existingTripColumns =
+        new Set(tripColumns.map(column => column.name));
+
+    for (const column of ["start_date", "end_date"]) {
+        if (!existingTripColumns.has(column)) {
+            await run(`ALTER TABLE trips ADD COLUMN ${column} TEXT`);
+            console.log(`✅ Added trips.${column}`);
+        }
+    }
 
     db.run(`
   CREATE TABLE IF NOT EXISTS notifications (
@@ -874,118 +980,412 @@ app.get(
     }
 );
 
+app.get("/hotel-inventory", async (req, res) => {
+    try {
+        const hotels = await hotelBooking.listInventory();
+        res.json({ success: true, hotels });
+    } catch (error) {
+        console.error("GET HOTEL INVENTORY ERROR:", error);
+        res.status(500).json({ success: false, message: "Failed to load bookable hotels." });
+    }
+});
 
+app.get("/hotel-inventory/rooms/:roomTypeId/availability", async (req, res) => {
+    try {
+        const roomTypeId = Number(req.params.roomTypeId);
+        const availability = await hotelBooking.availability(
+            roomTypeId,
+            req.query.checkIn,
+            req.query.checkOut
+        );
+        res.json({ success: true, availability });
+    } catch (error) {
+        res.status(error.status || 500).json({
+            success: false,
+            message: error.message || "Failed to check room availability.",
+        });
+    }
+});
 
-app.post(
-    "/create-order",
+app.get("/admin/hotel-inventory", auth, requireHotelAdmin, async (req, res) => {
+    try {
+        const hotels = await hotelBooking.listInventory({ includeInactive: true });
+        res.json({ success: true, hotels });
+    } catch (error) {
+        console.error("GET ADMIN HOTEL INVENTORY ERROR:", error);
+        res.status(500).json({ success: false, message: "Failed to load inventory settings." });
+    }
+});
+
+app.put(
+    "/admin/hotel-inventory/room-types/:roomTypeId",
+    auth,
+    trustedOrigin,
+    requireHotelAdmin,
     async (req, res) => {
-
         try {
-
-            console.log("================================");
-            console.log("💰 CREATE ORDER");
-            console.log("Request body:", req.body);
-            console.log("Razorpay configured:", !!razorpay);
-            console.log("================================");
-
-            if (!razorpay) {
-
-                return res.status(500).json({
-                    success: false,
-                    message: "Razorpay is not configured",
-                });
-
-            }
-
-            const amount =
-                Number(req.body.amount);
-
-            console.log("Amount received:", amount);
-
-            if (
-                !amount ||
-                amount <= 0
-            ) {
-
+            const price = Number(req.body.price);
+            const totalRooms = Number(req.body.totalRooms);
+            if (!Number.isFinite(price) || price < 0 || !Number.isInteger(totalRooms)) {
                 return res.status(400).json({
                     success: false,
-                    message: "Invalid amount",
+                    message: "Enter a valid nightly price and total room count.",
                 });
-
             }
-
-            const order =
-                await razorpay.orders.create({
-
-                    amount:
-                        Math.round(amount * 100),
-
-                    currency:
-                        "INR",
-
-                    receipt:
-                        `receipt_${Date.now()}`,
-
-                });
-
-            console.log("✅ Razorpay order created:");
-            console.log("Order ID:", order.id);
-            console.log("Order amount:", order.amount);
-            console.log("Order currency:", order.currency);
-
-            return res.json({
-
-                success: true,
-
-                order,
-
+            const updated = await hotelBooking.updateRoomType({
+                roomTypeId: Number(req.params.roomTypeId),
+                pricePaise: Math.round(price * 100),
+                totalRooms,
             });
-
+            res.json({ success: true, roomType: updated });
         } catch (error) {
-
-            console.error(
-                "❌ CREATE ORDER ERROR:",
-                error
-            );
-
-            return res.status(500).json({
-
+            res.status(error.status || 500).json({
                 success: false,
-
-                message:
-                    "Unable to create order",
-
-                error:
-                    error.message,
-
+                message: error.message || "Unable to update room inventory.",
             });
-
         }
     }
 );
 
+app.post("/hotel-reservations", auth, trustedOrigin, async (req, res) => {
+    try {
+        const reservation = await hotelBooking.createHold({
+            userId: req.user.id,
+            roomTypeId: Number(req.body.roomTypeId),
+            checkIn: req.body.checkIn,
+            checkOut: req.body.checkOut,
+            rooms: Number(req.body.rooms),
+        });
+        res.status(201).json({ success: true, reservation });
+    } catch (error) {
+        res.status(error.status || 500).json({
+            success: false,
+            message: error.message || "Unable to hold rooms for those dates.",
+            availableRooms: error.availableRooms,
+        });
+    }
+});
+
+app.post("/hotel-reservations/:reservationId/release", auth, trustedOrigin, async (req, res) => {
+    try {
+        await hotelBooking.releaseHold({
+            userId: req.user.id,
+            reservationId: req.params.reservationId,
+        });
+        res.json({ success: true });
+    } catch (error) {
+        console.error("RELEASE HOTEL HOLD ERROR:", error);
+        res.status(500).json({ success: false, message: "Unable to release this room hold." });
+    }
+});
+
+app.post("/hotel-reservations/:reservationId/payment-failed", auth, trustedOrigin, async (req, res) => {
+    try {
+        const reservationId = req.params.reservationId;
+        const reservation = await hotelBooking.getReservation(reservationId, req.user.id);
+        if (!reservation || !reservation.razorpay_order_id) {
+            return res.status(404).json({ success: false, message: "Payment attempt is not linked to your room hold." });
+        }
+        const paymentId = typeof req.body.paymentId === "string" ? req.body.paymentId : null;
+        let providerStatus = "reported_failed";
+        if (paymentId) {
+            if (!razorpay) {
+                return res.status(503).json({ success: false, message: "Cannot verify the payment failure with Razorpay." });
+            }
+            const payment = await razorpay.payments.fetch(paymentId);
+            if (payment.order_id !== reservation.razorpay_order_id) {
+                return res.status(400).json({ success: false, message: "Payment does not match your room hold." });
+            }
+            providerStatus = payment.status;
+        }
+        const result = await hotelBooking.recordFailedPayment({
+            userId: req.user.id,
+            reservationId,
+            paymentId,
+            providerStatus,
+        });
+        res.json({ success: true, released: result.released, status: providerStatus });
+    } catch (error) {
+        res.status(error.status || 502).json({
+            success: false,
+            message: error.message || "Unable to verify the payment attempt.",
+        });
+    }
+});
+
+app.post("/hotel-reservations/:reservationId/order", auth, trustedOrigin, async (req, res) => {
+    const reservationId = req.params.reservationId;
+    let orderClaimed = false;
+    try {
+        if (!razorpay) {
+            return res.status(503).json({ success: false, message: "Razorpay is not configured." });
+        }
+        const claim = await hotelBooking.claimOrder({
+            userId: req.user.id,
+            reservationId,
+        });
+        if (claim.existing) {
+            const existingOrder = await razorpay.orders.fetch(claim.reservation.razorpay_order_id);
+            return res.json({ success: true, order: existingOrder });
+        }
+        orderClaimed = true;
+        const order = await razorpay.orders.create({
+            amount: claim.reservation.amount_paise,
+            currency: "INR",
+            receipt: `h_${reservationId}`,
+            notes: {
+                reservation_id: reservationId,
+                user_id: String(req.user.id),
+            },
+        });
+        await hotelBooking.saveOrder({ reservationId, orderId: order.id });
+        res.json({ success: true, order });
+    } catch (error) {
+        if (orderClaimed) {
+            await hotelBooking.failOrder(reservationId).catch((updateError) => {
+                console.error("RESET HOTEL ORDER STATE ERROR:", updateError);
+            });
+        }
+        console.error("CREATE HOTEL PAYMENT ORDER ERROR:", error);
+        res.status(error.status || 502).json({
+            success: false,
+            message: error.message || "Unable to create the Razorpay order.",
+        });
+    }
+});
+
+app.post("/hotel-reservations/:reservationId/verify-payment", auth, trustedOrigin, async (req, res) => {
+    const { reservationId } = req.params;
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body;
+    try {
+        if (!razorpay || !process.env.RAZORPAY_KEY_SECRET) {
+            return res.status(503).json({ success: false, message: "Razorpay payment verification is not configured." });
+        }
+        if (!orderId || !paymentId || !signature) {
+            return res.status(400).json({ success: false, message: "Missing Razorpay payment details." });
+        }
+        const reservation = await hotelBooking.getReservation(reservationId, req.user.id);
+        if (!reservation || reservation.razorpay_order_id !== orderId) {
+            return res.status(400).json({ success: false, message: "Payment does not match your room reservation." });
+        }
+        if (!verifyRazorpaySignature({
+            orderId,
+            paymentId,
+            signature,
+            secret: process.env.RAZORPAY_KEY_SECRET,
+        })) {
+            return res.status(400).json({ success: false, message: "Payment signature verification failed." });
+        }
+
+        const [order, payment] = await Promise.all([
+            razorpay.orders.fetch(orderId),
+            razorpay.payments.fetch(paymentId),
+        ]);
+        if (!validateCapturedPayment(payment, order, reservation)) {
+            if (payment.status !== "captured") {
+                await hotelBooking.releaseHold({ userId: req.user.id, reservationId });
+            }
+            return res.status(402).json({
+                success: false,
+                message: "Razorpay has not confirmed a captured payment for this reservation.",
+            });
+        }
+
+        const user = await get("SELECT name, email, phone FROM users WHERE id = ?", [req.user.id]);
+        if (!user) {
+            return res.status(401).json({ success: false, message: "Your account could not be verified." });
+        }
+        const result = await hotelBooking.confirmPayment({
+            userId: req.user.id,
+            reservationId,
+            payment,
+            user,
+        });
+        if (result.refundRequired) {
+            let refund;
+            let refundError;
+            try {
+                refund = await razorpay.payments.refund(payment.id, {
+                    amount: payment.amount,
+                    notes: { reservation_id: reservationId, reason: "Room hold expired before payment confirmation" },
+                });
+                if (refund.status === "failed") {
+                    refundError = new Error("Razorpay reported a failed refund.");
+                }
+            } catch (error) {
+                refundError = error;
+                console.error("EXPIRED HOTEL RESERVATION REFUND ERROR:", error);
+            }
+            await hotelBooking.completeExpiredPaymentRefund({
+                reservationId,
+                refund,
+                paymentRecordId: result.paymentRecordId,
+                amountPaise: payment.amount,
+                error: refundError,
+            });
+            return res.status(409).json({
+                success: false,
+                message: refundError
+                    ? "Payment was captured after the room hold expired. The room was not booked, and the refund could not be initiated; contact support."
+                    : "Payment was captured after the room hold expired. The room was not booked; a refund has been initiated.",
+                refundStatus: refundError ? "failed" : (refund.status || "pending"),
+            });
+        }
+
+        if (!result.alreadyConfirmed && user.email) {
+            try {
+                await sendEmail({
+                    to: user.email,
+                    subject: "Hotel booking confirmed - TravelHub",
+                    html: `<p>Your payment was verified and your stay at ${result.booking.hotel_name} is confirmed.</p>
+                      <p>Check-in: ${result.booking.check_in}<br>Check-out: ${result.booking.check_out}</p>`,
+                });
+            } catch (emailError) {
+                console.error("HOTEL CONFIRMATION EMAIL ERROR:", emailError);
+            }
+        }
+        res.json({ success: true, booking: result.booking });
+    } catch (error) {
+        console.error("VERIFY HOTEL PAYMENT ERROR:", error);
+        res.status(error.status || 502).json({
+            success: false,
+            message: error.message || "Unable to verify payment with Razorpay.",
+        });
+    }
+});
+
+app.post("/bookings/:bookingId/cancel", auth, trustedOrigin, async (req, res) => {
+    try {
+        const existingBooking = await get(
+            "SELECT booking_source FROM bookings WHERE id = ? AND user_id = ?",
+            [Number(req.params.bookingId), req.user.id]
+        );
+        if (existingBooking?.booking_source?.startsWith("hotelbeds_")) {
+            const cancellation = await hotelSupplier.cancel(req.user.id, Number(req.params.bookingId));
+            return res.json({ success: true, ...cancellation });
+        }
+        const cancellation = await hotelBooking.cancelBooking({
+            bookingId: Number(req.params.bookingId),
+            userId: req.user.id,
+            reason: typeof req.body.reason === "string" ? req.body.reason.slice(0, 500) : "",
+        });
+        if (!cancellation.refundEligible) {
+            return res.json({
+                success: true,
+                status: "cancelled",
+                refundStatus: "not_eligible",
+                message: "Booking cancelled. The 24-hour full-refund cutoff has passed, so no refund is due.",
+            });
+        }
+        if (!razorpay) {
+            const error = new Error("Razorpay is not configured.");
+            await hotelBooking.updateCancellationRefund({ bookingId: cancellation.booking.id, error });
+            return res.status(503).json({
+                success: false,
+                message: "Cancellation was not completed because Razorpay refunds are unavailable. Your room remains booked.",
+            });
+        }
+        let refund;
+        let refundError;
+        try {
+            refund = await razorpay.payments.refund(cancellation.paymentId, {
+                amount: cancellation.amountPaise,
+                notes: { booking_id: String(cancellation.booking.id), reason: "Guest cancellation within policy" },
+            });
+            if (refund.status === "failed") {
+                refundError = new Error("Razorpay reported a failed refund.");
+            }
+        } catch (error) {
+            refundError = error;
+            console.error("HOTEL CANCELLATION REFUND ERROR:", error);
+        }
+        await hotelBooking.updateCancellationRefund({
+            bookingId: cancellation.booking.id,
+            refund,
+            error: refundError,
+        });
+        if (refundError) {
+            return res.status(502).json({
+                success: false,
+                message: refund?.status === "failed"
+                    ? "Razorpay declined the refund. Your booking remains active; you may submit a new cancellation request."
+                    : "The refund request status could not be confirmed. Your room remains held while support reconciles the payment; do not retry checkout.",
+            });
+        }
+        res.json({
+            success: true,
+            status: refund.status === "processed" ? "cancelled" : "cancellation_pending",
+            refundStatus: refund.status || "pending",
+            message: refund.status === "processed"
+                ? "Booking cancelled and refund processed."
+                : "Cancellation is pending. The room remains held until Razorpay confirms the refund.",
+        });
+    } catch (error) {
+        res.status(error.status || 500).json({
+            success: false,
+            message: error.message || "Unable to cancel this booking.",
+        });
+    }
+});
+
+app.post("/razorpay/webhook", async (req, res) => {
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    const signature = req.get("x-razorpay-signature");
+    if (!secret) {
+        return res.status(503).json({ success: false, message: "Razorpay webhook verification is not configured." });
+    }
+    if (!Buffer.isBuffer(req.body) || !verifyRazorpayWebhookSignature(req.body, signature, secret)) {
+        return res.status(400).json({ success: false, message: "Invalid Razorpay webhook signature." });
+    }
+
+    let event;
+    try {
+        event = JSON.parse(req.body.toString("utf8"));
+    } catch (error) {
+        return res.status(400).json({ success: false, message: "Invalid Razorpay webhook JSON." });
+    }
+    if (event.event !== "refund.processed" && event.event !== "refund.failed") {
+        return res.json({ received: true, ignored: true });
+    }
+    const refund = event.payload?.refund?.entity;
+    const expectedStatus = event.event === "refund.processed" ? "processed" : "failed";
+    if (!refund?.id || !refund.payment_id || refund.status !== expectedStatus || !Number.isInteger(refund.amount)) {
+        return res.status(400).json({ success: false, message: "Razorpay refund webhook payload is incomplete." });
+    }
+    try {
+        const result = await hotelBooking.applyRefundWebhook({
+            refundId: refund.id,
+            paymentId: refund.payment_id,
+            amountPaise: refund.amount,
+            status: refund.status,
+        });
+        res.json({ received: true, applied: result.applied, ignored: result.ignored });
+    } catch (error) {
+        console.error("RAZORPAY REFUND WEBHOOK ERROR:", error);
+        res.status(error.status || 500).json({
+            success: false,
+            message: error.status ? error.message : "Unable to update the refund record.",
+        });
+    }
+});
+
+
+app.post("/create-order", auth, (_req, res) => res.status(410).json({ success: false, message: "This payment endpoint is retired. Use the hotel reservation checkout." }));
+
 app.get("/mailbox/bookings", auth, async (req, res) => {
   try {
-    const bookings = await all(`
-      SELECT id, customer_name, customer_email, customer_contact,
-             hotel_name, hotel_location, check_in, check_out, amount,
-             razorpay_order_id, razorpay_payment_id, status, created_at
-      FROM bookings
-      WHERE user_id = ?
-      ORDER BY created_at DESC
-    `, [req.user.id]);
-
-    res.json({
-      success: true,
-      bookings
-    });
+    const result = await bookingHistory.getPage(req.user.id, req.query);
+    res.json({ success: true, ...result });
 
   } catch (error) {
     console.error("GET BOOKING MAILBOX ERROR:", error);
 
-    res.status(500).json({
+    res.status(error.status || 500).json({
       success: false,
-      message: "Failed to load booking mailbox"
+      message: error.status === 400
+        ? error.message
+        : "Failed to load booking mailbox",
+      ...(error.status === 400 ? { status: 400 } : {}),
     });
   }
 });
@@ -993,595 +1393,7 @@ app.get("/mailbox/bookings", auth, async (req, res) => {
 // VERIFY RAZORPAY PAYMENT + SEND BOOKING EMAILS
 // ============================================================
 
-app.post(
-  "/verify-payment",
-  auth,
-  async (req, res) => {
-
-    try {
-
-      console.log(
-        "================================"
-      );
-
-      console.log(
-        "🔐 VERIFY PAYMENT"
-      );
-
-      console.log(
-        "================================"
-      );
-
-
-      const {
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature,
-
-        customerName,
-        customerEmail,
-        customerContact,
-
-        hotelName,
-        hotelLocation,
-
-        checkIn,
-        checkOut,
-
-        amount,
-
-      } = req.body;
-
-
-      // =================================================
-      // CHECK PAYMENT DATA
-      // =================================================
-
-      if (
-        !razorpay_order_id ||
-        !razorpay_payment_id ||
-        !razorpay_signature
-      ) {
-
-        return res.status(400).json({
-
-          success: false,
-
-          message:
-            "Missing Razorpay payment information",
-
-        });
-
-      }
-
-
-      // =================================================
-      // CREATE SIGNATURE
-      // =================================================
-
-      const generatedSignature =
-        crypto
-          .createHmac(
-            "sha256",
-            process.env.RAZORPAY_KEY_SECRET
-          )
-          .update(
-            `${razorpay_order_id}|${razorpay_payment_id}`
-          )
-          .digest("hex");
-
-
-      // =================================================
-      // VERIFY SIGNATURE
-      // =================================================
-
-      if (
-        generatedSignature !==
-        razorpay_signature
-      ) {
-
-        console.error(
-          "❌ INVALID RAZORPAY SIGNATURE"
-        );
-
-
-        return res.status(400).json({
-
-          success: false,
-
-          message:
-            "Payment signature verification failed",
-
-        });
-
-      }
-
-
-      console.log(
-        "✅ Razorpay payment verified"
-      );
-
-
-      // =================================================
-      // BOOKING ID
-      // =================================================
-
-      const bookingResult =
-        await run(
-          `
-          INSERT INTO bookings (
-
-            user_id,
-
-            customer_name,
-            customer_email,
-            customer_contact,
-
-            hotel_name,
-            hotel_location,
-
-            check_in,
-            check_out,
-
-            amount,
-
-            razorpay_order_id,
-            razorpay_payment_id,
-
-            status
-
-          )
-
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-
-          [
-
-            req.user.id,
-
-            customerName,
-            customerEmail,
-            customerContact,
-
-            hotelName,
-            hotelLocation,
-
-            checkIn,
-            checkOut,
-
-            Number(amount),
-
-            razorpay_order_id,
-            razorpay_payment_id,
-
-            "confirmed",
-
-          ]
-        );
-
-
-      const bookingId =
-        bookingResult.lastID;
-
-
-      console.log(
-        "================================"
-      );
-
-      console.log(
-        "🏨 BOOKING CREATED"
-      );
-
-      console.log(
-        "Booking ID:",
-        bookingId
-      );
-
-      console.log(
-        "Customer:",
-        customerName
-      );
-
-      console.log(
-        "Email:",
-        customerEmail
-      );
-
-      console.log(
-        "Hotel:",
-        hotelName
-      );
-
-      console.log(
-        "Location:",
-        hotelLocation
-      );
-
-      console.log(
-        "Check-in:",
-        checkIn
-      );
-
-      console.log(
-        "Check-out:",
-        checkOut
-      );
-
-      console.log(
-        "Amount:",
-        amount
-      );
-
-      console.log(
-        "Payment ID:",
-        razorpay_payment_id
-      );
-
-      console.log(
-        "================================"
-      );
-
-
-
-      // =================================================
-      // CUSTOMER EMAIL
-      // =================================================
-
-      await sendEmail({
-
-        to:
-          customerEmail,
-
-        subject:
-          "🎉 Hotel Booking Confirmed - TravelHub",
-
-        html: `
-
-          <div
-            style="
-              font-family: Arial, sans-serif;
-              max-width: 650px;
-              margin: auto;
-              background: #f8fafc;
-              padding: 30px;
-            "
-          >
-
-            <div
-              style="
-                background: #ffffff;
-                border-radius: 16px;
-                padding: 30px;
-              "
-            >
-
-              <h1
-                style="
-                  color: #16a34a;
-                  margin-bottom: 8px; 
-                "
-              >
-                🎉 Hotel Booking Confirmed!
-              </h1>
-
-              <p>
-                Hi <strong>${customerName}</strong>,
-              </p>
-
-              <p>
-                Your hotel booking with
-                <strong>TravelHub</strong>
-                has been successfully confirmed.
-              </p>
-
-
-              <hr />
-
-
-              <h2>
-                🏨 Booking Details
-              </h2>
-
-
-              <p>
-                <strong>Hotel:</strong>
-                ${hotelName}
-              </p>
-
-
-              <p>
-                <strong>Location:</strong>
-                ${hotelLocation}
-              </p>
-
-
-              <p>
-                <strong>Check-in:</strong>
-                ${checkIn}
-              </p>
-
-
-              <p>
-                <strong>Check-out:</strong>
-                ${checkOut}
-              </p>
-
-
-              <p>
-                <strong>Guest:</strong>
-                ${customerName}
-              </p>
-
-
-              <p>
-                <strong>Email:</strong>
-                ${customerEmail}
-              </p>
-
-
-              <p>
-                <strong>Contact:</strong>
-                ${customerContact || "N/A"}
-              </p>
-
-
-              <div
-                style="
-                  background: #f0fdf4;
-                  border-radius: 12px;
-                  padding: 18px;
-                  margin-top: 20px;
-                "
-              >
-
-                <h2
-                  style="
-                    color: #15803d;
-                  "
-                >
-                  💰 Payment
-                </h2>
-
-                <p>
-                  <strong>Amount Paid:</strong>
-                  ₹${Number(amount).toLocaleString("en-IN")}
-                </p>
-
-                <p>
-                  <strong>Payment Status:</strong>
-                  ✅ Successful
-                </p>
-
-                <p>
-                  <strong>Payment ID:</strong>
-                  ${razorpay_payment_id}
-                </p>
-
-                <p>
-                  <strong>Order ID:</strong>
-                  ${razorpay_order_id}
-                </p>
-
-                <p>
-                  <strong>Booking ID:</strong>
-                  BK-${bookingId}
-                </p>
-
-              </div>
-
-
-              <hr />
-
-
-              <p>
-                Thank you for booking with TravelHub.
-              </p>
-
-
-              <p>
-                Have a wonderful trip! ✈️
-              </p>
-
-            </div>
-
-          </div>
-
-        `,
-
-      });
-
-
-      console.log(
-        "📧 Customer confirmation email sent to:",
-        customerEmail
-      );
-
-
-      // =================================================
-      // ADMIN EMAIL
-      // =================================================
-
-      await sendEmail({
-
-        to:
-          process.env.EMAIL_USER,
-
-        subject:
-          "🏨 New Hotel Booking - TravelHub",
-
-        html: `
-
-          <div
-            style="
-              font-family: Arial, sans-serif;
-              max-width: 650px;
-              margin: auto;
-            "
-          >
-
-            <h1>
-              🏨 New Hotel Booking
-            </h1>
-
-
-            <h2>
-              Customer Details
-            </h2>
-
-
-            <p>
-              <strong>Name:</strong>
-              ${customerName}
-            </p>
-
-
-            <p>
-              <strong>Email:</strong>
-              ${customerEmail}
-            </p>
-
-
-            <p>
-              <strong>Contact:</strong>
-              ${customerContact || "N/A"}
-            </p>
-
-
-            <hr />
-
-
-            <h2>
-              Hotel Details
-            </h2>
-
-
-            <p>
-              <strong>Hotel:</strong>
-              ${hotelName}
-            </p>
-
-
-            <p>
-              <strong>Location:</strong>
-              ${hotelLocation}
-            </p>
-
-
-            <p>
-              <strong>Check-in:</strong>
-              ${checkIn}
-            </p>
-
-
-            <p>
-              <strong>Check-out:</strong>
-              ${checkOut}
-            </p>
-
-
-            <hr />
-
-
-            <h2>
-              Payment Details
-            </h2>
-
-
-            <p>
-              <strong>Amount:</strong>
-              ₹${Number(amount).toLocaleString("en-IN")}
-            </p>
-
-
-            <p>
-              <strong>Payment Status:</strong>
-              ✅ Successful
-            </p>
-
-
-            <p>
-              <strong>Payment ID:</strong>
-              ${razorpay_payment_id}
-            </p>
-
-
-            <p>
-              <strong>Order ID:</strong>
-              ${razorpay_order_id}
-            </p>
-
-
-            <p>
-              <strong>Booking ID:</strong>
-              BK-${bookingId}
-            </p>
-
-
-          </div>
-
-        `,
-
-      });
-
-
-      console.log(
-        "📧 Admin booking email sent to:",
-        process.env.EMAIL_USER
-      );
-
-
-      // =================================================
-      // FINAL RESPONSE
-      // =================================================
-
-      return res.json({
-
-        success: true,
-
-        message:
-          "Payment verified and hotel booking confirmed.",
-
-        bookingId,
-
-      });
-
-
-    } catch (error) {
-
-      console.error(
-        "================================"
-      );
-
-      console.error(
-        "❌ VERIFY PAYMENT ERROR"
-      );
-
-      console.error(
-        error
-      );
-
-      console.error(
-        "================================"
-      );
-
-
-      return res.status(500).json({
-
-        success: false,
-
-        message:
-          "Payment verified but booking processing failed.",
-
-        error:
-          error.message,
-
-      });
-
-    }
-
-  }
-);
-
+app.post("/verify-payment", auth, (_req, res) => res.status(410).json({ success: false, message: "This payment endpoint is retired. Hotel bookings require an active room reservation and server-side payment verification." }));
 
 app.post("/register", async (req, res) => {
     try {
@@ -2182,6 +1994,8 @@ app.post(
                 location,
                 price,
                 image,
+                start_date,
+                end_date,
             } = req.body;
 
             if (
@@ -2194,6 +2008,30 @@ app.post(
                 });
             }
 
+            if (
+                !isValidDateOnly(start_date) ||
+                !isValidDateOnly(end_date) ||
+                end_date < start_date
+            ) {
+                return res.status(400).json({
+                    message: "Valid start and end dates are required, and the end date cannot be before the start date.",
+                });
+            }
+
+            const hasPrice =
+                price !== undefined &&
+                price !== null &&
+                price !== "";
+
+            if (
+                hasPrice &&
+                (!Number.isFinite(Number(price)) || Number(price) < 0)
+            ) {
+                return res.status(400).json({
+                    message: "Trip budget must be a non-negative number.",
+                });
+            }
+
             const result =
                 await run(
                     `
@@ -2203,17 +2041,21 @@ app.post(
                         location,
                         price,
                         image,
+                        start_date,
+                        end_date,
                         user_id
                     )
 
                     VALUES
-                    (?, ?, ?, ?, ?)
+                    (?, ?, ?, ?, ?, ?, ?)
                     `,
                     [
                         title,
                         location,
-                        price || "",
+                        hasPrice ? String(Number(price)) : "",
                         image || "",
+                        start_date,
+                        end_date,
                         req.user.id,
                     ]
                 );
@@ -2241,15 +2083,20 @@ app.post(
 
 app.get(
     "/trips",
+    auth,
     async (req, res) => {
         try {
 
             const rows =
-                await all(`
+                await all(
+                    `
                     SELECT *
                     FROM trips
+                    WHERE user_id = ?
                     ORDER BY id DESC
-                `);
+                    `,
+                    [req.user.id]
+                );
 
             res.json(rows);
 
@@ -2262,13 +2109,75 @@ app.get(
     }
 );
 
+app.put(
+    "/trips/:id/schedule",
+    auth,
+    async (req, res) => {
+        try {
+            const { start_date, end_date, price } = req.body;
+
+            if (
+                !isValidDateOnly(start_date) ||
+                !isValidDateOnly(end_date) ||
+                end_date < start_date
+            ) {
+                return res.status(400).json({
+                    message: "Valid start and end dates are required, and the end date cannot be before the start date.",
+                });
+            }
+
+            const hasPrice =
+                price !== undefined &&
+                price !== null &&
+                price !== "";
+
+            if (
+                hasPrice &&
+                (!Number.isFinite(Number(price)) || Number(price) < 0)
+            ) {
+                return res.status(400).json({
+                    message: "Trip budget must be a non-negative number.",
+                });
+            }
+
+            const result = await run(
+                `
+                UPDATE trips
+                SET start_date = ?,
+                    end_date = ?,
+                    price = ?
+                WHERE id = ? AND user_id = ?
+                `,
+                [
+                    start_date,
+                    end_date,
+                    hasPrice ? String(Number(price)) : "",
+                    req.params.id,
+                    req.user.id,
+                ]
+            );
+
+            if (!result.changes) {
+                return res.status(404).json({ message: "Trip not found." });
+            }
+
+            res.json({ success: true, message: "Trip schedule updated." });
+        } catch (error) {
+            res.status(500).json({
+                message: "Failed to update trip schedule",
+                error: error.message,
+            });
+        }
+    }
+);
+
 
 app.get(
     "/trips/:id",
     async (req, res) => {
         try {
             const trip = await get(
-                `SELECT * FROM trips WHERE id = ? LIMIT 1`,
+                `SELECT id, title, location, price, image, user_id FROM trips WHERE id = ? LIMIT 1`,
                 [req.params.id]
             );
 
@@ -2297,7 +2206,7 @@ app.get(
             const rows =
                 await all(
                     `
-                    SELECT *
+                    SELECT id, title, location, price, image, user_id
                     FROM trips
 
                     WHERE user_id = ?
@@ -5065,7 +4974,7 @@ app.delete(
     }
 );
 
-app.get("/api/hotel-images", async (req, res) => {
+app.get(["/hotel-images", "/api/hotel-images"], async (req, res) => {
     try {
         const city = req.query.city || "hotel";
         const count = Number(req.query.count) || 15;
@@ -5118,6 +5027,13 @@ async function startServer() {
     try {
 
         await initializeDatabase();
+
+        const holdExpiryTimer = setInterval(() => {
+            hotelBooking.runExpirySweep().catch(error => {
+                console.error("HOTEL HOLD EXPIRY SWEEP ERROR:", error);
+            });
+        }, 60_000);
+        holdExpiryTimer.unref();
 
         app.listen(
             PORT,

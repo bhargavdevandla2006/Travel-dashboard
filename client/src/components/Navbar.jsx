@@ -586,7 +586,7 @@ export default function Navbar({
         flex items-center justify-between transition-all duration-300
         ${
           sticky
-            ? "sticky top-0 z-[1100] isolate rounded-2xl border border-slate-200 bg-white px-6 py-5 shadow-xl shadow-slate-900/15 dark:border-white/10 dark:bg-[#0b1220] dark:shadow-black/40 lg:px-8"
+            ? "sticky top-0 z-[1100] isolate rounded-2xl border border-slate-200 bg-white px-6 py-6 shadow-xl shadow-slate-900/15 dark:border-white/10 dark:bg-[#0b1220] dark:shadow-black/40 lg:px-8 lg:py-7"
             : "relative z-50 rounded-3xl border border-gray-100 bg-white/60 px-8 py-5 shadow-lg backdrop-blur-md dark:border-gray-800 dark:bg-[#0f172a]/80"
         }
       `}
@@ -600,7 +600,7 @@ export default function Navbar({
       <div>
 
         <h1
-          className={`font-bold text-slate-900 dark:text-white ${sticky ? "text-3xl" : "text-3xl"}`}
+          className={`font-bold text-slate-900 dark:text-white ${sticky ? "text-3xl lg:text-4xl" : "text-3xl"}`}
         >
 
           {t("Dashboard")}
@@ -700,11 +700,12 @@ export default function Navbar({
               setOpen(false);
 
             }}
-            className="
+            className={`
               relative
 
               w-12
               h-12
+              ${sticky ? "lg:w-14 lg:h-14" : ""}
 
               rounded-2xl
 
@@ -722,7 +723,7 @@ export default function Navbar({
               flex
               items-center
               justify-center
-            "
+            `}
           >
 
             <FaBell className="text-lg" />
@@ -1177,9 +1178,10 @@ export default function Navbar({
 
         <button
           onClick={toggleTheme}
-          className="
+          className={`
             w-12
             h-12
+            ${sticky ? "lg:w-14 lg:h-14" : ""}
 
             rounded-full
 
@@ -1198,7 +1200,7 @@ export default function Navbar({
             flex
             items-center
             justify-center
-          "
+          `}
         >
 
           {darkMode
@@ -1255,9 +1257,10 @@ export default function Navbar({
                 "https://i.pravatar.cc/150"
               }
               alt="Profile"
-              className="
+              className={`
                 w-12
                 h-12
+                ${sticky ? "lg:w-14 lg:h-14" : ""}
 
                 rounded-full
 
@@ -1265,7 +1268,7 @@ export default function Navbar({
 
                 border-2
                 border-blue-500
-              "
+              `}
             />
 
 

@@ -14,7 +14,6 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
         
-        cookieDomainRewrite: "localhost",
         rewrite: (path) => path.replace(/^\/api/, ''),
       },
     },

@@ -27,6 +27,8 @@ import {
   FaArrowLeft,
 } from "react-icons/fa";
 
+const TRIP_CHECKOUT_ENABLED = false;
+
 export default function TripDetails() {
 
   const { state } = useLocation();
@@ -1397,16 +1399,16 @@ export default function TripDetails() {
 
               <button
                 onClick={handlePayment}
-                disabled={paymentLoading}
-                className="mt-4 bg-green-500 hover:bg-green-600 disabled:bg-gray-400 px-6 py-3 rounded-2xl font-bold cursor-pointer disabled:cursor-not-allowed"
+                disabled={!TRIP_CHECKOUT_ENABLED || paymentLoading}
+                title="Trip checkout is not available yet."
+                className="mt-4 bg-green-500 disabled:bg-gray-400 px-6 py-3 rounded-2xl font-bold cursor-not-allowed"
               >
-
-                {paymentLoading
-                  ? "Processing..."
-                  : "Pay ₹850"
-                }
+                Trip booking coming soon
 
               </button>
+              <p className="mt-2 max-w-48 text-center text-sm text-blue-100">
+                Hotel reservations are available from the Hotels page.
+              </p>
 
             </div>
 

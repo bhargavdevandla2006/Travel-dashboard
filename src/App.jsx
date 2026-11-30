@@ -19,6 +19,7 @@ import Mailbox from "./pages/Mailbox";
 import Hotels from "./pages/Hotel";
 import Transport from "./pages/Transport";
 import HotelDetails from "./pages/HotelDetails";
+import HotelInventoryAdmin from "./pages/HotelInventoryAdmin";
 import Booking from "./pages/Booking";
 import DestinationDetails from "./pages/DestinationDetails";
 import TravelerProfile from "./pages/TravelerProfile";
@@ -265,6 +266,15 @@ export default function App() {
                             element={
                                 <ProtectedRoute>
                                     <Booking />
+                                </ProtectedRoute>
+                            }
+                        />
+
+                        <Route
+                            path="/admin/hotel-inventory"
+                            element={
+                                <ProtectedRoute>
+                                    <HotelInventoryAdmin />
                                 </ProtectedRoute>
                             }
                         />

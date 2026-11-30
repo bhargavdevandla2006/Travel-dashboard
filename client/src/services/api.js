@@ -1,4 +1,22 @@
-export const apiUrl = import.meta.env.VITE_API_URL || "http://localhost:3000";
+export const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? "/api" : "http://localhost:3000");
+
+function buildUrl(path) {
+  if (!path) return apiUrl;
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${apiUrl}${normalizedPath}`;
+}
+
+function getConnectionErrorMessage(error) {
+  const message = error && error.message ? error.message : "";
+  const normalizedMessage = message.toLowerCase();
+
+  if (normalizedMessage.includes("failed to fetch") || normalizedMessage.includes("unexpected end of json input") || normalizedMessage.includes("invalid json response")) {
+    return "Unable to connect to the server. Please make sure the backend is running and try again.";
+  }
+
+  return message || "Request failed";
+}
 
 export async function getRazorpayKey() {
   return request("/razorpay-key");
@@ -29,52 +47,89 @@ async function parseJsonResponse(response) {
   try {
     return JSON.parse(text);
   } catch (error) {
-    throw new Error(`Invalid JSON response from ${response.url}: ${text}`, {
-      cause: error,
-    });
+    if (response.ok) {
+      throw new Error(`Invalid JSON response from ${response.url}: ${text}`, {
+        cause: error,
+      });
+    }
+
+    return {
+      message: `Request failed: ${response.status} ${response.statusText}`,
+      rawResponse: text,
+    };
   }
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(`${apiUrl}${path}`, options);
-  const data = await parseJsonResponse(response);
+  const url = buildUrl(path);
 
-  if (!response.ok) {
-    if (data && data.message) {
-      throw new Error(data.message);
+  try {
+    const response = await fetch(url, options);
+    const data = await parseJsonResponse(response);
+
+    if (!response.ok) {
+      if (data && data.message) {
+        throw new Error(data.message);
+      }
+      throw new Error(`Request failed: ${response.status} ${response.statusText}`);
     }
-    throw new Error(`Request failed: ${response.status} ${response.statusText}`);
-  }
 
+    return data;
+  } catch (error) {
+    throw new Error(getConnectionErrorMessage(error), { cause: error });
+  }
+}
+
+async function supplierRequest(path, options = {}) {
+  const response = await fetch(buildUrl(path), {
+    ...options,
+    credentials: "include",
+  });
+  const data = await parseJsonResponse(response);
+  if (!response.ok) {
+    const error = new Error(data?.message || `Request failed: ${response.status} ${response.statusText}`);
+    error.status = response.status;
+    error.response = data;
+    throw error;
+  }
   return data;
 }
 
 export async function loginUser(data) {
+  try {
+    const response = await fetch(buildUrl("/login"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      credentials: "include",
+      body: JSON.stringify(data)
+    });
 
-    const response = await fetch(
-        `${apiUrl}/login`,
-        {
-            method: "POST",
+    const text = await response.text();
+    let result = null;
 
-            headers: {
-                "Content-Type": "application/json"
-            },
-
-            credentials: "include",
-
-            body: JSON.stringify(data)
+    if (text) {
+      try {
+        result = JSON.parse(text);
+      } catch (error) {
+        if (!response.ok) {
+          throw new Error(`Request failed: ${response.status} ${response.statusText}`, {
+            cause: error,
+          });
         }
-    );
-
-    const result = await response.json();
+        throw new Error("Server returned an invalid response.", { cause: error });
+      }
+    }
 
     if (!response.ok) {
-        throw new Error(
-            result.message || "Login failed"
-        );
+      throw new Error(result?.message || `Request failed: ${response.status} ${response.statusText}`);
     }
 
     return result;
+  } catch (error) {
+    throw new Error(getConnectionErrorMessage(error), { cause: error });
+  }
 }
 
 export const sendOtp = async (data) => {
@@ -168,7 +223,9 @@ export const logoutUser = async () => {
 };
 
 export const getTrips = async () => {
-  return request("/trips");
+  return request("/trips", {
+    credentials: "include",
+  });
 };
 
 export const createTrip = async (tripData) => {
@@ -179,6 +236,17 @@ export const createTrip = async (tripData) => {
     },
     credentials: "include",
     body: JSON.stringify(tripData),
+  });
+};
+
+export const updateTripSchedule = async (tripId, schedule) => {
+  return request(`/trips/${tripId}/schedule`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    credentials: "include",
+    body: JSON.stringify(schedule),
   });
 };
 
@@ -221,5 +289,111 @@ export async function verifyPayment(paymentData) {
         body: JSON.stringify(paymentData),
     });
 }
+
+export const getHotelInventory = async () => {
+  return request("/hotel-inventory");
+};
+
+export const getHotelSupplierStatus = async () => supplierRequest("/hotel-suppliers/status");
+
+export const searchHotelSupplier = async (criteria) => supplierRequest("/hotel-suppliers/search", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(criteria),
+});
+
+export const getHotelSupplierOffer = async (offerId) =>
+  supplierRequest(`/hotel-suppliers/offers/${encodeURIComponent(offerId)}`);
+
+export const recheckHotelSupplierOffer = async (offerId) => supplierRequest(
+  `/hotel-suppliers/offers/${encodeURIComponent(offerId)}/recheck`,
+  { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
+);
+
+export const bookHotelSupplierOffer = async (offerId, data) => supplierRequest(
+  `/hotel-suppliers/offers/${encodeURIComponent(offerId)}/book`,
+  { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }
+);
+
+export const getHotelSupplierBooking = async (bookingId) =>
+  supplierRequest(`/hotel-suppliers/bookings/${encodeURIComponent(bookingId)}`);
+
+export const getHotelRoomAvailability = async (roomTypeId, checkIn, checkOut) => {
+  const query = new URLSearchParams({ checkIn, checkOut });
+  return request(`/hotel-inventory/rooms/${roomTypeId}/availability?${query}`);
+};
+
+export const createHotelReservation = async ({ roomTypeId, checkIn, checkOut, rooms }) => {
+  return request("/hotel-reservations", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ roomTypeId, checkIn, checkOut, rooms }),
+  });
+};
+
+export const createHotelOrder = async (reservationId) => {
+  return request(`/hotel-reservations/${reservationId}/order`, {
+    method: "POST",
+    credentials: "include",
+  });
+};
+
+export const verifyHotelPayment = async (reservationId, paymentData) => {
+  return request(`/hotel-reservations/${reservationId}/verify-payment`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(paymentData),
+  });
+};
+
+export const releaseHotelReservation = async (reservationId) => {
+  return request(`/hotel-reservations/${reservationId}/release`, {
+    method: "POST",
+    credentials: "include",
+  });
+};
+
+export const reportFailedHotelPayment = async (reservationId, paymentId) => {
+  return request(`/hotel-reservations/${reservationId}/payment-failed`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paymentId }),
+  });
+};
+
+export const cancelHotelBooking = async (bookingId, reason = "") => {
+  return request(`/bookings/${bookingId}/cancel`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
+};
+
+export const getBookingHistory = async (filters = {}) => {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined && value !== null && value !== "") {
+      query.set(key, String(value));
+    }
+  }
+  return request(`/mailbox/bookings?${query.toString()}`, { credentials: "include" });
+};
+
+export const getAdminHotelInventory = async () => {
+  return request("/admin/hotel-inventory", { credentials: "include" });
+};
+
+export const updateAdminHotelRoomType = async (roomTypeId, data) => {
+  return request(`/admin/hotel-inventory/room-types/${roomTypeId}`, {
+    method: "PUT",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+};
 
 export default apiUrl;

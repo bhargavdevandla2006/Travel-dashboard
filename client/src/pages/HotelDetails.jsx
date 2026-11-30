@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { cacheHotelPhoto } from "../services/places";
 
 export default function HotelDetails() {
   const { state } = useLocation();
@@ -482,20 +483,26 @@ export default function HotelDetails() {
                   Your stay
                 </p>
 
-                <div className="rounded-full bg-green-50 px-3 py-1 text-xs font-bold text-green-600">
-                  ● Available
+                <div className={`rounded-full px-3 py-1 text-xs font-bold ${
+                  state.room_type_id
+                    ? "bg-green-50 text-green-600"
+                    : "bg-slate-100 text-slate-600"
+                }`}>
+                  {state.room_type_id ? "● Internal inventory" : "Discovery only"}
                 </div>
 
               </div>
 
               <div className="mt-3 flex items-end gap-2">
 
-                <h2 className="text-4xl font-black text-orange-500">
-                  ₹4,500
+                <h2 className="text-2xl font-black text-orange-500">
+                  {state.room_type_id
+                    ? `₹${(state.price_paise / 100).toLocaleString("en-IN")}`
+                    : "No live price"}
                 </h2>
 
                 <span className="pb-1 text-sm text-slate-400">
-                  / night
+                  {state.room_type_id ? "/ night" : ""}
                 </span>
 
               </div>
@@ -543,19 +550,30 @@ export default function HotelDetails() {
               {/* BOOK */}
 
               <button
-                onClick={() =>
+                disabled={!state.room_type_id}
+                onClick={() => {
+                  if (!state.room_type_id) return;
+                  cacheHotelPhoto(
+                    state.name || "Hotel",
+                    state.vicinity,
+                    currentImage
+                  );
+
                   navigate(
                     "/booking",
                     {
-                      state: state,
+                      state: {
+                        ...state,
+                        photoUrl: currentImage || state.photoUrl || null,
+                      },
                     }
-                  )
-                }
-                className="group relative mt-8 w-full overflow-hidden rounded-2xl bg-gradient-to-r from-orange-500 to-orange-600 px-6 py-4 font-black text-white shadow-xl shadow-orange-200 transition-all duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-orange-300 active:translate-y-0"
+                  );
+                }}
+                className="group relative mt-8 w-full overflow-hidden rounded-2xl bg-gradient-to-r from-orange-500 to-orange-600 px-6 py-4 font-black text-white shadow-xl shadow-orange-200 transition-all duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-orange-300 active:translate-y-0 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:shadow-none"
               >
 
                 <span className="relative z-10">
-                  Book This Hotel →
+                  {state.room_type_id ? "Book This Hotel →" : "Discovery listing — not bookable here"}
                 </span>
 
                 <span className="absolute inset-0 -translate-x-full bg-gradient-to-r from-transparent via-white/30 to-transparent transition-transform duration-700 group-hover:translate-x-full" />
@@ -563,7 +581,9 @@ export default function HotelDetails() {
               </button>
 
               <p className="mt-4 text-center text-xs text-slate-400">
-                🔒 Secure booking · No hidden charges
+                {state.room_type_id
+                  ? "🔒 Secure booking · live room availability checked"
+                  : "This listing is from Google Places; TravelHub does not manage its inventory."}
               </p>
 
             </div>

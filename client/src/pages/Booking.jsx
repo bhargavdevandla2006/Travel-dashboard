@@ -1,10 +1,14 @@
 import { useLocation, useNavigate } from "react-router-dom";
 
 import {
-  createOrder,
-  verifyPayment,
+  createHotelOrder,
+  createHotelReservation,
+  getHotelRoomAvailability,
   getProfile,
   getRazorpayKey,
+  reportFailedHotelPayment,
+  releaseHotelReservation,
+  verifyHotelPayment,
 } from "../services/api";
 
 import { useEffect, useState } from "react";
@@ -17,8 +21,22 @@ export default function Booking() {
 
   const [checkIn, setCheckIn] = useState("");
   const [checkOut, setCheckOut] = useState("");
-
+  const [rooms, setRooms] = useState(1);
+  const [availabilityState, setAvailabilityState] = useState({
+    roomKey: "",
+    availableRooms: null,
+    error: "",
+  });
   const [loading, setLoading] = useState(false);
+  const roomKey = state?.room_type_id && checkIn && checkOut && checkIn < checkOut
+    ? `${state.room_type_id}:${checkIn}:${checkOut}`
+    : "";
+  const availableRooms = availabilityState.roomKey === roomKey
+    ? availabilityState.availableRooms
+    : null;
+  const availabilityError = availabilityState.roomKey === roomKey
+    ? availabilityState.error
+    : "";
 
   // =====================================================
   // GET LOGGED-IN USER
@@ -39,6 +57,31 @@ export default function Booking() {
 
     loadUser();
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (!roomKey) return undefined;
+
+    getHotelRoomAvailability(state.room_type_id, checkIn, checkOut)
+      .then(({ availability }) => {
+        if (active) {
+          setAvailabilityState({
+            roomKey,
+            availableRooms: availability.available_rooms,
+            error: "",
+          });
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setAvailabilityState({ roomKey, availableRooms: null, error: error.message });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [roomKey, state?.room_type_id, checkIn, checkOut]);
 
   // =====================================================
   // NO HOTEL
@@ -64,6 +107,12 @@ export default function Booking() {
           >
             ← Go Back
           </button>
+          <button
+            onClick={() => navigate("/")}
+            className="mt-3 block w-full rounded-xl border border-slate-200 px-6 py-3 font-bold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50"
+          >
+            Back to TravelHub
+          </button>
         </div>
       </div>
     );
@@ -85,38 +134,45 @@ export default function Booking() {
     "Location unavailable";
 
   const hotelImage =
+    state.photoUrl ||
     state.photo ||
     state.image ||
     state.imageUrl ||
     state.thumbnail ||
-    state.photoUrl ||
     "";
 
-  const bookingAmount = 4500;
+  const pricePerNight = Number(state.price_paise || 0) / 100;
+  const stayNights =
+    checkIn && checkOut
+      ? Math.max(
+          0,
+          Math.round(
+            (new Date(`${checkOut}T00:00:00Z`) -
+              new Date(`${checkIn}T00:00:00Z`)) /
+              86400000
+          )
+        )
+      : 0;
+  const bookingAmount = pricePerNight * stayNights * rooms;
+  const today = new Date();
+  const earliestDate = `${today.getFullYear()}-${String(
+    today.getMonth() + 1
+  ).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
 
   // =====================================================
   // PAYMENT
   // =====================================================
 
   const handlePayment = async () => {
+    let reservationId = null;
     try {
-      console.log("================================");
-      console.log("🚀 HOTEL PAYMENT STARTED");
-      console.log("================================");
-
-      // =================================================
-      // CHECK USER
-      // =================================================
-
+      if (!state.room_type_id) {
+        throw new Error("This hotel is for discovery only and does not have bookable internal room inventory.");
+      }
       if (!user) {
         alert("Please login first.");
         return;
       }
-
-      // =================================================
-      // CUSTOMER DETAILS
-      // =================================================
-
       const customerName =
         user.name ||
         user.username ||
@@ -135,325 +191,103 @@ export default function Booking() {
         alert(
           "Please add your email address to your profile before booking."
         );
-
         return;
       }
-
-      // =================================================
-      // CHECK DATES
-      // =================================================
-
       if (!checkIn || !checkOut) {
-        alert(
-          "Please select check-in and check-out dates."
-        );
-
-        return;
+        throw new Error("Please select check-in and check-out dates.");
       }
-
       if (checkIn >= checkOut) {
-        alert(
-          "Check-out date must be after check-in date."
-        );
-
-        return;
+        throw new Error("Check-out date must be after check-in date.");
       }
-
-      // =================================================
-      // HOTEL DETAILS
-      // =================================================
-
-      const hotelName = displayHotelName;
-
-      const hotelLocation = displayHotelLocation;
-
       setLoading(true);
-
-      // =================================================
-      // GET RAZORPAY KEY
-      // =================================================
-
-      console.log("🔑 Getting Razorpay key...");
-
-      const razorpayKeyResponse =
-        await getRazorpayKey();
-
-      if (
-        !razorpayKeyResponse ||
-        !razorpayKeyResponse.success ||
-        !razorpayKeyResponse.key
-      ) {
-        throw new Error(
-          "Razorpay key could not be loaded."
-        );
+      const razorpayKeyResponse = await getRazorpayKey();
+      const holdResponse = await createHotelReservation({
+        roomTypeId: state.room_type_id,
+        checkIn,
+        checkOut,
+        rooms,
+      });
+      reservationId = holdResponse.reservation.id;
+      if (!razorpayKeyResponse?.key) {
+        throw new Error("Razorpay key could not be loaded.");
       }
-
-      const razorpayKey =
-        razorpayKeyResponse.key;
-
-      console.log("✅ Razorpay key loaded");
-
-      // =================================================
-      // CHECK RAZORPAY SCRIPT
-      // =================================================
-
       if (!window.Razorpay) {
-        throw new Error(
-          "Razorpay checkout failed to load. Please refresh the page."
-        );
+        throw new Error("Razorpay checkout failed to load. Please refresh the page.");
       }
-
-      // =================================================
-      // CREATE ORDER
-      // =================================================
-
-      console.log("💰 Creating Razorpay order...");
-
-      const orderResponse =
-        await createOrder(bookingAmount);
-
-      console.log(
-        "✅ ORDER RESPONSE:",
-        orderResponse
-      );
-
-      if (
-        !orderResponse ||
-        !orderResponse.success ||
-        !orderResponse.order ||
-        !orderResponse.order.id
-      ) {
-        throw new Error(
-          orderResponse?.message ||
-          "Unable to create Razorpay order."
-        );
+      const orderResponse = await createHotelOrder(reservationId);
+      if (!orderResponse?.order?.id) {
+        throw new Error(orderResponse?.message || "Unable to create Razorpay order.");
       }
-
-      const order =
-        orderResponse.order;
-
-      console.log(
-        "🆔 Order ID:",
-        order.id
-      );
-
-      // =================================================
-      // RAZORPAY OPTIONS
-      // =================================================
-
+      const order = orderResponse.order;
+      const hotelName = displayHotelName;
       const options = {
-        key: razorpayKey,
-
+        key: razorpayKeyResponse.key,
         amount: order.amount,
-
-        currency:
-          order.currency || "INR",
-
+        currency: order.currency || "INR",
         name: "TravelHub",
-
-        description:
-          `Hotel booking - ${hotelName}`,
-
+        description: `Hotel booking - ${hotelName}`,
         order_id: order.id,
-
-        // =================================================
-        // CUSTOMER DETAILS
-        // =================================================
-
         prefill: {
           name: customerName,
-
           email: customerEmail,
-
           contact: customerContact,
         },
-
-        // =================================================
-        // BOOKING DETAILS
-        // =================================================
-
-        notes: {
-          hotel_name: hotelName,
-
-          hotel_location: hotelLocation,
-
-          check_in: checkIn,
-
-          check_out: checkOut,
-        },
-
-        theme: {
-          color: "#6366f1",
-        },
-
-        // =================================================
-        // PAYMENT SUCCESS
-        // =================================================
-
-        handler: async function (response) {
-          console.log("================================");
-          console.log("✅ RAZORPAY PAYMENT SUCCESS");
-
-          console.log(
-            "Payment ID:",
-            response.razorpay_payment_id
-          );
-
-          console.log(
-            "Order ID:",
-            response.razorpay_order_id
-          );
-
-          console.log("================================");
-
+        theme: { color: "#6366f1" },
+        handler: async (response) => {
           try {
-            // =================================================
-            // VERIFY PAYMENT
-            // =================================================
-
-            console.log(
-              "🔐 Sending payment to /verify-payment..."
-            );
-
-            const verification =
-              await verifyPayment({
-                razorpay_order_id:
-                  response.razorpay_order_id,
-
-                razorpay_payment_id:
-                  response.razorpay_payment_id,
-
-                razorpay_signature:
-                  response.razorpay_signature,
-
-                // CUSTOMER
-                customerName:
-                  customerName,
-
-                customerEmail:
-                  customerEmail,
-
-                customerContact:
-                  customerContact,
-
-                // HOTEL
-                hotelName:
-                  hotelName,
-
-                hotelLocation:
-                  hotelLocation,
-
-                // DATES
-                checkIn:
-                  checkIn,
-
-                checkOut:
-                  checkOut,
-
-                // PAYMENT
-                amount:
-                  bookingAmount,
-              });
-
-            console.log(
-              "✅ VERIFY RESPONSE:",
-              verification
-            );
-
-            // =================================================
-            // SUCCESS
-            // =================================================
-
-            if (
-              verification &&
-              verification.success
-            ) {
-              alert(
-                "🎉 Hotel Booking Confirmed!\n\n" +
-                `Hotel: ${hotelName}\n` +
-                `Location: ${hotelLocation}\n` +
-                `Check-in: ${checkIn}\n` +
-                `Check-out: ${checkOut}\n` +
-                `Amount Paid: ₹${bookingAmount}\n\n` +
-                "Your booking has been added to your Mailbox."
-              );
-
+            const verification = await verifyHotelPayment(reservationId, {
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            });
+            if (verification?.success && verification.booking) {
+              alert("Payment was verified by Razorpay and your room booking is confirmed.");
               navigate("/mailbox");
             } else {
-              alert(
-                verification?.message ||
-                "Payment was successful, but booking verification failed."
-              );
+              alert(verification?.message || "Razorpay did not confirm this payment.");
             }
           } catch (error) {
-            console.error(
-              "❌ VERIFY PAYMENT ERROR:",
-              error
-            );
-
-            alert(
-              "⚠️ Payment was successful,\n" +
-              "but booking verification failed.\n\n" +
-              error?.message
-            );
+            console.error("HOTEL PAYMENT VERIFICATION ERROR:", error);
+            alert(`Payment was submitted, but the server could not confirm the booking. Check your mailbox or contact support before paying again.\n\n${error.message}`);
+          } finally {
+            setLoading(false);
           }
-
-          setLoading(false);
+        },
+        modal: {
+          ondismiss: async () => {
+            try {
+              await releaseHotelReservation(reservationId);
+            } catch (error) {
+              console.error("ROOM HOLD RELEASE ERROR:", error);
+            }
+            setLoading(false);
+          },
         },
       };
-
-      // =================================================
-      // CREATE RAZORPAY
-      // =================================================
-
-      const razorpay =
-        new window.Razorpay(options);
-
-      // =================================================
-      // PAYMENT FAILED
-      // =================================================
-
-      razorpay.on(
-        "payment.failed",
-        function (response) {
-          console.error(
-            "❌ PAYMENT FAILED:",
-            response
+      const checkout = new window.Razorpay(options);
+      checkout.on("payment.failed", async (response) => {
+        try {
+          await reportFailedHotelPayment(
+            reservationId,
+            response?.error?.metadata?.payment_id
           );
-
-          alert(
-            "❌ Payment Failed\n\n" +
-            (
-              response?.error?.description ||
-              "Payment could not be completed."
-            )
-          );
-
-          setLoading(false);
+        } catch (error) {
+          console.error("FAILED PAYMENT VERIFICATION ERROR:", error);
         }
-      );
-
-      // =================================================
-      // OPEN RAZORPAY
-      // =================================================
-
-      console.log("🟢 Opening Razorpay...");
-
-      razorpay.open();
+        alert(response?.error?.description || "Payment could not be completed. Room availability will be released once the failed payment is verified or the hold expires.");
+        setLoading(false);
+      });
+      checkout.open();
     } catch (error) {
-      console.error(
-        "❌ PAYMENT FLOW ERROR:",
-        error
-      );
-
-      alert(
-        "❌ Payment Error\n\n" +
-        (
-          error?.message ||
-          "Something went wrong."
-        )
-      );
-
+      if (reservationId) {
+        try {
+          await releaseHotelReservation(reservationId);
+        } catch (releaseError) {
+          console.error("ROOM HOLD RELEASE ERROR:", releaseError);
+        }
+      }
+      console.error("HOTEL PAYMENT FLOW ERROR:", error);
+      alert(error.message || "Unable to start hotel checkout.");
       setLoading(false);
     }
   };
@@ -489,6 +323,23 @@ export default function Booking() {
 
       <div className="pointer-events-none absolute bottom-[12%] left-[8%] hidden h-14 w-14 items-center justify-center rounded-2xl border border-white/80 bg-white/50 text-2xl shadow-lg backdrop-blur-xl sm:flex animate-bounce [animation-delay:1000ms]">
         🌍
+      </div>
+
+      <div className="relative z-10 mx-auto mb-4 flex w-full max-w-3xl flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => navigate("/hotels")}
+          className="inline-flex items-center gap-2 rounded-full border border-white/80 bg-white/75 px-4 py-2.5 text-sm font-bold text-slate-700 shadow-sm backdrop-blur transition hover:-translate-y-0.5 hover:bg-white hover:shadow-md"
+        >
+          <span aria-hidden="true">←</span> Back to stays
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate("/")}
+          className="inline-flex items-center gap-2 rounded-full border border-indigo-100 bg-indigo-50/80 px-4 py-2.5 text-sm font-bold text-indigo-700 transition hover:bg-indigo-100"
+        >
+          Travel dashboard <span aria-hidden="true">↗</span>
+        </button>
       </div>
 
       {/* =================================================
@@ -607,7 +458,7 @@ export default function Booking() {
 
                 <span className="block text-2xl font-black text-orange-600">
 
-                  ₹4500
+                  ₹{pricePerNight.toLocaleString("en-IN")}
 
                 </span>
 
@@ -675,10 +526,14 @@ export default function Booking() {
 
                   <input
                     type="date"
+                    min={earliestDate}
                     value={checkIn}
-                    onChange={(e) =>
-                      setCheckIn(e.target.value)
-                    }
+                    onChange={(e) => {
+                      setCheckIn(e.target.value);
+                      if (checkOut && e.target.value >= checkOut) {
+                        setCheckOut("");
+                      }
+                    }}
                     className="w-full bg-transparent px-3 py-3 text-sm font-bold text-slate-800 outline-none"
                   />
 
@@ -704,6 +559,7 @@ export default function Booking() {
 
                   <input
                     type="date"
+                    min={checkIn || earliestDate}
                     value={checkOut}
                     onChange={(e) =>
                       setCheckOut(e.target.value)
@@ -713,8 +569,39 @@ export default function Booking() {
 
                 </div>
 
+                <p className="mt-3 text-xs font-medium text-slate-500">
+                  {stayNights > 0
+                    ? `${stayNights} night${stayNights === 1 ? "" : "s"} selected`
+                    : "Choose check-in and check-out dates to see your stay length."}
+                </p>
+
               </div>
 
+            </div>
+
+            <div className="mt-5 rounded-2xl border border-sky-100 bg-sky-50/70 p-4">
+              <label htmlFor="room-quantity" className="block text-xs font-extrabold text-slate-700">
+                Rooms
+              </label>
+              <input
+                id="room-quantity"
+                type="number"
+                min="1"
+                max={availableRooms ?? state.total_rooms}
+                value={rooms}
+                onChange={(event) => {
+                  const quantity = Number(event.target.value);
+                  setRooms(Number.isInteger(quantity) && quantity > 0 ? quantity : 1);
+                }}
+                className="mt-2 w-24 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-800"
+              />
+              <p className={`mt-2 text-xs font-semibold ${availabilityError ? "text-red-600" : "text-slate-600"}`}>
+                {availabilityError
+                  ? availabilityError
+                  : availableRooms === null
+                    ? "Select dates to check live availability."
+                    : `${availableRooms} room${availableRooms === 1 ? "" : "s"} available for these dates.`}
+              </p>
             </div>
 
           </div>
@@ -795,7 +682,9 @@ export default function Booking() {
 
               <span className="font-bold text-slate-700">
 
-                ₹4500
+                {stayNights > 0
+                  ? `₹${pricePerNight.toLocaleString("en-IN")} × ${stayNights} night${stayNights === 1 ? "" : "s"} × ${rooms} room${rooms === 1 ? "" : "s"}`
+                  : "Select dates to calculate"}
 
               </span>
 
@@ -811,7 +700,7 @@ export default function Booking() {
 
               <span className="font-bold text-emerald-600">
 
-                Included
+                Not currently calculated
 
               </span>
 
@@ -829,7 +718,9 @@ export default function Booking() {
 
               <span className="text-2xl font-black text-orange-600">
 
-                ₹4500
+                {stayNights > 0
+                  ? `₹${bookingAmount.toLocaleString("en-IN")}`
+                  : "—"}
 
               </span>
 
@@ -843,7 +734,7 @@ export default function Booking() {
 
           <button
             onClick={handlePayment}
-            disabled={loading}
+            disabled={loading || stayNights < 1 || !state.room_type_id || availableRooms === null || availableRooms < rooms}
            className="group relative mt-6 flex w-full items-center justify-center gap-3 overflow-hidden rounded-2xl bg-gradient-to-r from-indigo-500 via-blue-500 to-cyan-500 px-5 py-4 text-sm font-black text-white shadow-lg shadow-blue-300/30 transition-all duration-300 hover:-translate-y-1 hover:scale-[1.02] hover:shadow-2xl hover:shadow-blue-400/50 active:scale-[0.97] animate-[buttonGlow_3s_ease-in-out_infinite] disabled:cursor-not-allowed disabled:opacity-60"
           >
 
@@ -861,7 +752,7 @@ export default function Booking() {
 
               {loading
                 ? "Processing Payment..."
-                : "Pay ₹4500 Securely"}
+                : `Pay ₹${bookingAmount.toLocaleString("en-IN")} Securely`}
 
             </span>
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import {
@@ -44,7 +44,7 @@ export default function Messages() {
   loadMessages();
 }, [id]);
 
-  async function loadUser() {
+  const loadUser = useCallback(async () => {
     try {
       setLoading(true);
 
@@ -65,12 +65,22 @@ export default function Messages() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [id]);
+
+  useEffect(() => {
+    const request = setTimeout(() => {
+      void loadUser();
+    }, 0);
+
+    return () => clearTimeout(request);
+  }, [loadUser]);
 
   const handleSend = async () => {
-  if (!input.trim()) return;
+  const trimmedMessage = message.trim();
+  if (!trimmedMessage || sending) return;
 
   try {
+    setSending(true);
     const response = await fetch(
       `${apiUrl}/messages/${id}`,
       {
@@ -80,7 +90,7 @@ export default function Messages() {
         },
         credentials: "include",
         body: JSON.stringify({
-          message: input.trim(),
+          message: trimmedMessage,
         }),
       }
     );
@@ -92,7 +102,7 @@ export default function Messages() {
       return;
     }
 
-    setInput("");
+    setMessage("");
     const messagesResponse = await fetch(
       `${apiUrl}/messages/${id}`,
       {
@@ -108,6 +118,8 @@ export default function Messages() {
 
   } catch (error) {
     console.error("SEND MESSAGE ERROR:", error);
+  } finally {
+    setSending(false);
   }
 };
 
