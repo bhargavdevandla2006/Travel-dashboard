@@ -399,7 +399,13 @@ export default function Hotels() {
       })
       .catch((statusError) => {
         console.error("Hotel supplier status load failed:", statusError);
-        if (active) setSupplierError("Unable to check external hotel supplier availability.");
+        if (active) {
+          setSupplierError(
+            statusError.status === 404
+              ? "Hotel supplier status endpoint is missing on the backend (404). Redeploy the backend with the current hotel supplier routes."
+              : statusError.message || "Unable to check external hotel supplier availability."
+          );
+        }
       });
     return () => {
       active = false;
