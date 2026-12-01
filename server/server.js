@@ -42,6 +42,7 @@ const {
 verifyEmailConnection();
 
 const auth = require("./middleware/auth");
+const createHotelAdminMiddleware = require("./middleware/hotelAdmin");
 const createTrustedOriginMiddleware = require("./middleware/trustedOrigin");
 
 const app = express();
@@ -211,35 +212,10 @@ app.use("/hotel-suppliers", createSupplierRouter({
     service: hotelSupplier,
 }));
 
-async function requireHotelAdmin(req, res, next) {
-    const adminEmails = (process.env.HOTEL_ADMIN_EMAILS || "")
-        .split(",")
-        .map(email => email.trim().toLowerCase())
-        .filter(Boolean);
-    if (adminEmails.length === 0) {
-        return res.status(503).json({
-            success: false,
-            message: "Hotel inventory administration is not configured.",
-        });
-    }
-
-    try {
-        const user = await get("SELECT email FROM users WHERE id = ?", [req.user.id]);
-        if (!user || !adminEmails.includes(String(user.email || "").toLowerCase())) {
-            return res.status(403).json({
-                success: false,
-                message: "Hotel inventory administrator access is required.",
-            });
-        }
-        next();
-    } catch (error) {
-        console.error("HOTEL ADMIN AUTHORIZATION ERROR:", error);
-        res.status(500).json({
-            success: false,
-            message: "Unable to verify inventory administration access.",
-        });
-    }
-}
+const requireHotelAdmin = createHotelAdminMiddleware({
+    get,
+    getAdminEmails: () => process.env.HOTEL_ADMIN_EMAILS,
+});
 
 function normalizePhone(phone) {
     if (phone === null || phone === undefined) return "";

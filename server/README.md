@@ -19,7 +19,7 @@ Set server variables in the backend host's secret/environment settings (or `serv
 | `RAZORPAY_KEY_ID` | Hotel checkout | Razorpay Checkout key ID. Use the Test Mode key in staging and Live Mode key only for approved production launch. |
 | `RAZORPAY_KEY_SECRET` | Hotel checkout | Server-only Razorpay API key secret for order/refund calls and payment-signature verification. Never expose it to the frontend. |
 | `RAZORPAY_WEBHOOK_SECRET` | Refund status reconciliation | Separate secret configured on the Razorpay webhook. Without it, refund webhook requests are rejected and refundable cancellations can remain pending. |
-| `HOTEL_ADMIN_EMAILS` | Inventory setup | Comma-separated email addresses of existing TravelHub accounts authorized to configure inventory. |
+| `HOTEL_ADMIN_EMAILS` | Inventory setup | Comma-separated email addresses of existing TravelHub accounts authorized to configure inventory. Compared case-insensitively with the authenticated account's email in the backend database. |
 | `VITE_API_URL` | Frontend deployment | Public backend API base URL. If omitted, production frontend builds use this project's Render backend; set this in the build environment to override it when deploying a different backend. |
 | `VITE_GOOGLE_MAPS_API_KEY` | Map/Places features | Public browser key for Google Maps/Places. Restrict it by allowed referrer and APIs in Google Cloud. |
 | `VITE_WEATHER_API_KEY` | Weather feature | Public browser key used by the destination weather UI. |
